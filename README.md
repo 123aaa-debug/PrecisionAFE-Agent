@@ -40,3 +40,6 @@ adc_alias.py 比较两次不同的录制：一次输入带内正弦，一次输�
 python adc_alias.py wanted.csv nuisance.csv --fs 2000 --wanted-hz 100 --nuisance-hz 1900 --wanted-in-peak-v 0.005 --nuisance-in-peak-v 0.005 --min-rejection-db 30
 
 同样的 100 Hz CSV 谱峰可能来自不同输入。示例一阶 20/450 Hz 滤波只给约 12.37 dB 拒斥，会被判不合格。20 和 450 Hz 在当前模型中是单级极点，不表示这段频带内都达到 200 V/V ±5%；示例增益容差只定义在 100 Hz。正式规格须确认是给极点还是要求平坦通带。
+
+## V1 native schematic
+See [V1.md](V1.md) for the board design, native generator and readback process.
