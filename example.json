@@ -1,0 +1,14 @@
+{
+  "input_peak_mv": 5,
+  "input_dc_max_mv": 20,
+  "gain": 200,
+  "ref_hz": 100,
+  "hp_hz": 20,
+  "lp_hz": 450,
+  "adc_min_v": 0.25,
+  "adc_max_v": 3.05,
+  "bias_v": 1.65,
+  "pre_swing_v": 1.2,
+  "tolerance_pct": 5,
+  "noise_budget_uvrms": 5
+}

@@ -1,0 +1,8 @@
+__pycache__/
+out*/
+*.local
+.env
+
+out*.net
+eda-board-probe.js
+eda-probe-read.js
