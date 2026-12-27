@@ -1,8 +1,6 @@
 """Standalone analog front-end design agent."""
 
 import argparse
-import csv
-from html import escape
 import json
 import math
 import os
@@ -12,23 +10,25 @@ import subprocess
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZipFile
 
-from afe import cli, generate
-from ecg import FIELDS, design_ecg
-from emg import FIELDS as EMG_FIELDS, design_emg
-from verification import positions, drill_table, reopen
-from photo import FIELDS as PHOTO_FIELDS, design_photo
-from pt100 import FIELDS as PT100_FIELDS, design_pt100
+from layout import validate_layout
+from topologies import TOPOLOGIES
+from verification import positions, drill_table
 
 
-# JSON reproduction and model calls share the same calculators and field definitions.
-TOPOLOGIES = {
-    "ecg": (FIELDS, design_ecg, "ECG simulator voltage input, INA333 conditioning and ADS1115."),
-    "emg5": (EMG_FIELDS, design_emg, "Five TRS inputs, ADS1298 and F405, battery-only simulator bench."),
-    "pt100": (PT100_FIELDS, design_pt100, "Four-wire passive Pt100 resistance, ratiometric MAX31865. Laboratory only."),
-    "photo": (PHOTO_FIELDS, design_photo, "Visible LED and external photodiode current. OPA320 transimpedance with ADS1115."),
-}
+def calculate(kind, spec):
+    topology = TOPOLOGIES[kind]
+    plan = topology.calculate(spec)
+    if plan["input"] != topology.plan_input:
+        raise ValueError("计算器与交付类型不一致")
+    from packing import require_policy
+    if 'board' in plan:require_policy(spec,plan['board'])
+    validate_layout(plan)
+    for gate in plan.get("gates", []):
+        if not math.isfinite(gate["margin"]) or gate["margin"] < 0:
+            raise ValueError("未通过检查 " + gate["name"])
+    return plan
 
 
 def structured(spec):
@@ -36,30 +36,28 @@ def structured(spec):
         raise ValueError("规格必须是 JSON 对象")
     kind = spec.get("topology")
     if "topology" not in spec:
-        matches = [key for key,(fields,_,_) in TOPOLOGIES.items() if set(spec)-{"name"}==fields.keys()]
+        matches = [key for key,t in TOPOLOGIES.items() if t.accepts(set(spec)-{"name"})]
         if len(matches)!=1:
             raise ValueError("无法唯一判定板型，请核对字段并指定 topology")
         kind = matches[0]
     if not isinstance(kind,str) or kind not in TOPOLOGIES:
         raise ValueError("未知板型，可用 " + ", ".join(TOPOLOGIES))
-    _, calculate, _ = TOPOLOGIES[kind]
-    normalized = {k:v for k,v in spec.items() if not (kind=="ecg" and k=="topology")}
-    return calculate(normalized), [{"mode":"reproduction","tool":"calculate_"+kind}]
+    return calculate(kind, spec), [{"mode":"reproduction","tool":"calculate_"+kind}]
 
 
 
-def tool(name, description, properties=None):
+def tool(name, description, properties=None, optional=frozenset()):
     return {"type": "function", "function": {
         "name": name, "description": description, "parameters": {
             "type": "object", "properties": properties or {},
-            "required": list(properties or {}), "additionalProperties": False,
+            "required": [k for k in properties or {} if k not in optional], "additionalProperties": False,
         },
     }}
 
 
 TOOLS = [
-    tool("calculate_"+kind, description, {k:{"type":"number","description":desc} for k,desc in fields.items()})
-    for kind,(fields,_,description) in TOPOLOGIES.items()
+    tool("calculate_"+kind, t.description, t.properties(), t.optional)
+    for kind,t in TOPOLOGIES.items()
 ] + [tool("approve_candidate", "Select the most recent valid design for local generation.")]
 
 
@@ -95,18 +93,27 @@ def model_client(model, base_url, key):
 def run_agent(brief, request):
     messages = [
         {"role": "system", "content": (
-            "Design one precision sensor bench board. For four-wire PT100 resistance use calculate_pt100. "
-            "For photodiode current use calculate_photo. No clinical use, lasers or human connection. "
-            "Both have a local STM32, 5 V regulated input and non-isolated RS-485 Modbus RTU. "
-            "Distinguish sensor front-end max_power_mw from whole instrument_power_mw. "
-            "Use calculate_emg5 only for five-channel EMG, and calculate_ecg for ECG. "
-            "The EMG5 board uses 0805 R/C and LEDs, five fixed TRS connectors, width 60 to 100 mm "
-            "and height 80 to 100 mm. Custom mounting coordinates are unsupported. "
-            "Accept only bench sensors, simulators or isolated waveform replay. "
+            "Deliver a complete low-voltage instrument board design for the requested bench use. No human connection, lasers or clinical use. "
+            "Default to a finished integrated design. Regression fixtures are internal tests only. "
+            "Account for power input and protection, rails, boot, programming, communication, indicators, "
+            "mating cables and mounting. Prefer keyed connectors for field wiring. Reserve headers for service or expansion. "
+            "Keep external accessories, unimplemented functions and outstanding hardware tests explicit. "
+            "Extract interfaces, electrical, thermal, mechanical and fabrication constraints. "
+            "Use a composable design tool for new signal chains. Propose multiple circuit structures when useful. "
+            "Use a reference board only when its entire function and interfaces match. "
+            "When portable, dual power, charging or battery support is requested use the integrated power field. "
+            "Use auto connector and cell unless explicitly specified. Never charge a primary cell. "
+            "Treat medical contact, mains, isolation, charging and runtime as hard constraints. "
+            "Distinguish sensor head power from complete instrument power. "
+            "Never substitute the nearest example, omit a constraint, or claim measured performance. "
+            "If no tool covers the brief, explain the missing model, components or validation in the user's language. "
             "Supply all explicit inputs. Convert units faithfully. "
+            "Minimize area and avoid large empty regions while meeting electrical, assembly and mechanical constraints. "
+            "Review package utilization, continuous gaps and sensitive routing before approval. "
+            "Omit optional board dimensions unless explicitly specified. Never inherit example dimensions. "
             "Do not invent missing bounds or silently relax user requirements. "
             "If information is missing or the requirements are infeasible, report why. "
-            "Review cutoff deviations, sampling rate, and headroom from tool output. "
+            "Check the returned scope, worst margins and interfaces against every requirement. "
             "Call approve_candidate separately only when the calculated design satisfies the brief. "
             "Reply in the language of the brief."
         )},
@@ -134,16 +141,29 @@ def run_agent(brief, request):
                     kind = name.removeprefix("calculate_")
                     if kind not in TOPOLOGIES:
                         raise ValueError("未知的计算工具")
-                    fields, calculate, _ = TOPOLOGIES[kind]
-                    if not isinstance(arguments,dict) or arguments.keys()!=fields.keys():
+                    topology = TOPOLOGIES[kind]
+                    if not isinstance(arguments,dict) or not topology.accepts(arguments.keys()):
                         keys = set(arguments) if isinstance(arguments,dict) else set()
-                        raise ValueError(f"缺少 {sorted(fields.keys()-keys)}，未知 {sorted(keys-fields.keys())}")
-                    candidate = calculate(arguments)
-                    outcome = {k:candidate[k] for k in ("analog","adc","thermal","scope","controller") if k in candidate}
+                        required = topology.fields.keys() - topology.optional
+                        raise ValueError(f"缺少 {sorted(required-keys)}，未知 {sorted(keys-topology.fields.keys())}")
+                    if (kind=="eeg8" and "power" not in arguments and
+                        re.search(r"板载供电|板载电源|集成电源|电池|充电|适配器|双供电|battery|charg(?:e|ing)|type[- ]?c|usb[- ]?c",brief,re.I)):
+                        raise ValueError("供电需求必须由 power 明确建模")
+                    candidate = calculate(kind, arguments)
+                    outcome = {k:candidate[k] for k in ("analog","adc","thermal","scope","controller","power") if k in candidate}
                     if "gates" in candidate:
                         outcome["checks"] = {"passed":len(candidate["gates"]),
-                            "alternatives":len(candidate["candidates"])}
+                            "closest": sorted(candidate["gates"], key=lambda g: g["margin"] /
+                                max(abs(g["limit"]), 1e-12))[:4],
+                            }
+                        if "candidates" in candidate:
+                            outcome["checks"]["alternatives"] = len(candidate["candidates"])
+                    if TOPOLOGIES[kind].summary:
+                        outcome.update(TOPOLOGIES[kind].summary(candidate))
                     board=candidate["board"]
+                    if "density_limits" in board:
+                        from packing import evaluate
+                        outcome['compactness']=evaluate(candidate)
                     outcome["board"] = {k:board[k] for k in ("width_mm","height_mm","passive_package","mounting_holes_mm") if k in board}
                 elif name == "approve_candidate" and arguments == {} and candidate and len(calls) == 1:
                     trace.append({"tool": name, "approved": True})
@@ -152,8 +172,7 @@ def run_agent(brief, request):
                     candidate = None
                     outcome = {"error": "需要先计算可行方案，再单独调用 approve_candidate"}
             except (ValueError, TypeError) as exc:
-                if name.startswith("calculate_"):
-                    candidate = None
+                candidate = None
                 outcome = {"error": str(exc)}
             trace.append({"tool": name, "result": outcome})
             messages.append({"role": "tool", "tool_call_id": call["id"],
@@ -191,7 +210,12 @@ def audit_manufacturing(output, board):
                    re.findall(r"^X(-?[\d.]+)Y(-?[\d.]+)\s*$", drill, re.M))
     tools = [float(m) for m in re.findall(r"^T\d+C([\d.]+)\s*$", drill, re.M)]
     target_holes = sorted(map(tuple, board["mounting_holes_mm"]))
-    if ("METRIC" not in drill or len(tools) != 1 or len(holes) != len(target_holes)
+    if board.get("locating_holes_mm"):
+        expected=[(*xy,board["hole_diameter_mm"]) for xy in target_holes]+[tuple(h) for h in board["locating_holes_mm"]]
+        got=[(*xy,d) for d,points in drill_table(drill).items() for xy in points]
+        if len(got)!=len(expected) or any(math.dist(a,b)>.01 for a,b in zip(sorted(expected),sorted(got))):
+            raise ValueError("电源插座定位孔或安装孔不匹配")
+    elif ("METRIC" not in drill or len(tools) != 1 or len(holes) != len(target_holes)
             or abs(tools[0] - board["hole_diameter_mm"]) > 0.01
             or any(math.dist(actual, target) > 0.01 for actual, target in zip(holes, target_holes))):
         raise ValueError("导出的非金属化安装孔与孔位或孔径输入不一致")
@@ -204,157 +228,44 @@ def audit_manufacturing(output, board):
             x,y,angle = board["placement_mm"][ref]
             for i in range(n):
                 delta = pitch*(i-(n-1)/2)
-                center = (x+delta,y,dia) if angle==0 else (x,y+delta,dia)
+                theta = math.radians(angle)
+                center = (x+delta*math.cos(theta),y+delta*math.sin(theta),dia)
                 match = next((p for p in actual if math.dist(center,p)<.015),None)
                 if match is None:
                     raise ValueError(f"{ref}.{i+1} 插件孔位或直径错误")
                 actual.remove(match)
+        for center in board.get("special_drills",[]):
+            match=next((p for p in actual if math.dist(center,p)<.015),None)
+            if match is None:raise ValueError("USB-C 屏蔽脚孔位或直径错误")
+            actual.remove(match)
         if actual:
             raise ValueError("导出文件有意外插件孔")
     elif not any(abs(k-1.1)<.01 and len(v)==7 for k,v in plated.items()):
         raise ValueError("金属化孔径或接口孔数不符")
-    return {"passed": True, "outline_size_mm": size, "npth_diameter_mm": tools[0],
+    return {"passed": True, "outline_size_mm": size, "npth_diameter_mm": board["hole_diameter_mm"], "npth_table":drill_table(drill),
             "npth_centers_mm": holes, "placement_references": len(references),
             "pth_counts": {k:len(v) for k,v in plated.items()}}
 
 
 def deliver(plan, output, trace, without_eda):
+    matches = [t for t in TOPOLOGIES.values() if t.plan_input == plan["input"]]
+    if len(matches) != 1:
+        raise ValueError("未找到唯一的交付工具")
+    validate_layout(plan)
     output.mkdir(parents=True, exist_ok=False)
-    plan_path = output / "design.json"
-    dump(plan_path, plan)
+    dump(output / "design.json", plan)
     dump(output / "agent-trace.json", trace)
-    if plan["input"] in ("photo","pt100"):
-        from sensor_build import build
-        dump(output / "adc-config.json", {"adc":plan["adc"]})
-        return build(plan, output, without_eda, audit_manufacturing)
-    dump(output / "adc-config.json", {"adc": plan["adc"], "gain": plan["analog"]["gain_total"]})
-    if plan["input"] == "emg5":
-        from emg_build import build
-        return build(plan, output, without_eda)
-    a = plan["analog"]
-    with (output / "analog-response.csv").open("w", encoding="utf-8", newline="") as file:
-        rows = csv.writer(file)
-        rows.writerow(("frequency_hz", "relative_gain_db_nominal"))
-        for step in range(101):
-            hz = 10 ** (-2 + step / 20)
-            db = -10 * math.log10((1 + (a["highpass_hz"] / hz) ** 2) *
-                                  (1 + (hz / a["lowpass_hz"]) ** 2))
-            rows.writerow((f"{hz:.5g}", f"{db:.4f}"))
-    status = "已计算"
-    eda_link = ""
-    preview = ""
-    pcb_section = ""
-    schematic_section = ""
-    export_ready = without_eda
-    if not without_eda:
-        generate(plan, output)
-        sch = next((output / "eda").glob("sch/*/*.esch2"))
-        format_check = cli("format", "validate", "--file", str(sch.resolve()))
-        dump(output / "format-check.json", format_check)
-        if not format_check["ok"]:
-            raise RuntimeError("EDA 文件格式检查未通过，请查看 format-check.json")
-        report = json.loads((output / "eda-check.json").read_text(encoding="utf-8"))
-        with (output / "bom.csv").open("w", encoding="utf-8-sig", newline="") as file:
-            writer = csv.writer(file)
-            writer.writerow(("Designator", "LCSC", "Manufacturer Part", "Part description"))
-            for component in report["netlist"]["components"].values():
-                props = component["props"]
-                writer.writerow([props.get(k, "") for k in
-                                 ("Designator", "Supplier Part", "Manufacturer Part", "LCSC Part Name")])
-        project = next((output / "eda").glob("*.eprj3"))
-        eda_link = f'<a href="eda/{escape(project.name)}">嘉立创工程</a><a href="bom.csv">BOM</a>'
-        preview = '<section><img src="schematic.png" alt="嘉立创 EDA 导出的心电采集原理图"></section>'
-        status = f"已生成并核对 {len(report['actual'])} 个网络"
-        if report.get("modules"):
-            schematic_section = (f'<section><h2>原理图</h2><p>{len(report["modules"])} 个功能区，'
-                                 f'{len(report["wiredLinks"])} 段主信号直接连线。'
-                                 '<a href="eda-check.json">查看网络验证</a></p></section>')
-        if plan.get("board"):
-            pcb = json.loads((output / "pcb-check.json").read_text(encoding="utf-8"))
-            dimensions = plan["board"]
-            pcb_status = "完成布线并通过 PCB DRC，待样板实测" if pcb["passed"] else "待解决 PCB 验证项"
-            production_links = '<a href="pcb-check.json">PCB 检查</a>'
-            audited = False
-            if pcb["passed"]:
-                from sensor_build import _prepare_pcb
-                pcb_path, = (output / "eda").glob("pcb/*.epcb2")
-                _prepare_pcb(output,pcb_path)
-                initial = json.loads((output/"pcb-format-check.json").read_text("utf8"))
-                persisted = reopen(project, report["actual"], dimensions["placement_mm"],
-                                   parts={r:c for r,c,*_ in plan["parts"]},
-                                   floating=plan.get("floating",["U1.2","U1.6","U1.7"]),
-                                   preview=(output/"pcb-reopen.png").resolve().as_posix())
-                dump(output / "reopen-check.json", persisted)
-                if not persisted["passed"]:
-                    raise RuntimeError("工程移出后复检失败，请查看 reopen-check.json")
-                strict = cli("format", "validate", "--file", str(pcb_path.resolve()))
-                relaxed = cli("format", "validate", "--file", str(pcb_path.resolve()), "--lenient")
-                dump(output / "pcb-format-check.json", {**initial, "strict": strict, "lenient": relaxed})
-                production_links += '<a href="pcb-format-check.json">PCB 文件格式检查</a>'
-                if not strict["ok"]:
-                    pcb_status += "。CLI 严格文件格式检查有提示，详见报告"
-                try:
-                    audit = audit_manufacturing(output, dimensions)
-                except (OSError, ValueError, KeyError, IndexError, BadZipFile) as exc:
-                    audit = {"passed": False, "error": str(exc)}
-                dump(output / "manufacturing-check.json", audit)
-                audited = audit["passed"]
-                export_ready = audited and strict["ok"]
-                production_links += '<a href="manufacturing-check.json">制造文件核对</a>'
-                pcb_status += "。板框、安装孔及坐标位号已核对" if audited else "。制造文件核对待处理"
-            if pcb.get("error"):
-                pcb_status += f"。{pcb['error']}"
-            elif not pcb["passed"]:
-                pcb_status += (f"。布线状态 {pcb['routing']['state']}，"
-                               f"未布连线 {pcb['unrouted']}，DRC 类别 {len(pcb['drc'])}")
-                if pcb.get("layoutIssues"):
-                    pcb_status += "。" + "。".join(pcb["layoutIssues"])
-            files = "".join(f'<a href="{filename}">{label}</a>' for filename, label in
-                            (("gerber.zip", "Gerber"), ("pick-and-place.csv", "贴片坐标"))
-                            if audited and pcb.get("exported", {}).get(filename))
-            image = '<img src="pcb.png" alt="嘉立创 EDA PCB 预览">' if pcb.get("preview") else ""
-            layout_details = ""
-            if pcb.get("placementReadback"):
-                lengths = pcb.get("analogLengths", {})
-                rows = "".join(f"<tr><td>{escape(net)}</td><td>{length * 0.0254:.2f} mm</td></tr>"
-                               for net, length in lengths.items() if isinstance(length, (int, float)))
-                layout_details = (f'<p>{len(pcb["placementReadback"])} 个器件的坐标和方向已读回。'
-                                  f'底层 GND 覆铜{"已重建" if pcb.get("groundPlane") else "待验证"}。'
-                                  f'已确认 {len(pcb.get("controlledRoutes", []))} 条锁定的顶层信号路径、'
-                                  f'{len(pcb.get("silkReadback", []))} 个统一方向的位号。</p>'
-                                  f'<details><summary>优先布线网络长度</summary><table>{rows}</table></details>')
-            pcb_section = (f'<section><h2>PCB {dimensions["width_mm"]} × {dimensions["height_mm"]} mm</h2>'
-                           f'<p>{escape(pcb_status)}</p>{layout_details}'
-                           f'<p>{production_links}{files}</p>{image}</section>')
-
-    html = f"""<!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>心电采集前端设计报告</title>
-<style>
-body{{margin:0;background:#f3f5f5;color:#162e30;font:16px/1.6 system-ui,sans-serif}}
-main{{max-width:900px;margin:auto;padding:48px 24px}} h1{{margin:.25em 0}}
-section{{background:#fff;padding:20px 24px;margin:18px 0;border-radius:12px}}
-dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:14px}}
-dt{{color:#41615d}} dd{{font-size:25px;margin:0}} a{{color:#005b51;margin-right:1.3em}}
-img{{width:100%;height:auto;display:block}}
-td{{padding:4px 28px 4px 0}}
-</style>
-<main><p>{status}</p><h1>心电采集前端设计报告</h1>
-<p>心电模拟器 → INA333 差分放大 → 高通与二级放大 → 低通 → ADS1115</p>
-<section><dl>
-<div><dt>总增益</dt><dd>{a['gain_total']:.1f} ×</dd></div>
-<div><dt>高通与低通拐点</dt><dd>{a['highpass_hz']:.2f} / {a['lowpass_hz']:.1f} Hz</dd></div>
-<div><dt>偏置电压</dt><dd>{a['bias_v']:.2f} V</dd></div>
-<div><dt>ADC 转换率设置</dt><dd>{plan['adc']['rate_sps']} SPS</dd></div>
-</dl><p>标称计算。低通衰减在输出奈奎斯特频率处为 {a['analog_at_output_nyquist_db']:.1f} dB，实际带外抑制、噪声和采样节拍需台架验证。</p></section>
-<section>{eda_link}<a href="design.json">设计参数</a><a href="adc-config.json">采样配置</a>
-<a href="analog-response.csv">名义频响</a><a href="agent-trace.json">运行记录</a></section>
-{pcb_section}
-{schematic_section}
-{preview}
-</main></html>"""
-    (output / "report.html").write_text(html, encoding="utf-8")
-    return export_ready
+    ready=matches[0].build(plan, output, without_eda, audit_manufacturing)
+    if ready and not without_eda and 'density_limits' in plan['board']:
+        from packing import readback
+        source=output/'pcb-check.json'
+        if not source.is_file():raise ValueError('紧凑度验收缺少 PCB 回读')
+        proof=readback(plan,json.loads(source.read_text('utf-8-sig')))
+        dump(output/'packing-check.json',proof)
+    if ready and not without_eda and 'interface_contract' in plan:
+        from sensor_contract import validate
+        dump(output/'interfaces-check.json',validate(plan,json.loads((output/'pcb-check.json').read_text('utf8'))))
+    return ready
 
 
 def main():

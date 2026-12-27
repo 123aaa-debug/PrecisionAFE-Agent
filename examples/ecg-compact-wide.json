@@ -1,0 +1,14 @@
+{
+  "name": "ecg-compact-wide",
+  "peak_mv": 5,
+  "offset_mv": 300,
+  "common_mode_min_v": 1.55,
+  "common_mode_max_v": 1.75,
+  "source_ohm_per_leg": 100,
+  "highpass_hz": 0.5,
+  "lowpass_hz": 33,
+  "min_sample_sps": 250,
+  "board_width_mm": 38,
+  "board_height_mm": 26,
+  "topology": "ecg"
+}

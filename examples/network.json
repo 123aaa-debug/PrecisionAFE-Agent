@@ -1,0 +1,23 @@
+{
+  "topology": "network",
+  "name": "level-monitor",
+  "drive": "voltage",
+  "bias": 2.5,
+  "amplitude": 2.5,
+  "source_ohm": 50,
+  "load_ohm": 1000000,
+  "structures": ["auto-passive"],
+  "targets": [
+    {"hz": 0, "min_gain": 0.46, "max_gain": 0.52},
+    {"hz": 5, "min_gain": 0.45, "max_gain": 0.52},
+    {"hz": 2000, "min_gain": 0, "max_gain": 0.03}
+  ],
+  "max_input_v": 5,
+  "max_output_v": 2.6,
+  "ambient_max_c": 50,
+  "max_hotspot_c": 55,
+  "theta_c_w": 500,
+  "max_power_mw": 2,
+  "board_width_mm": 40,
+  "board_height_mm": 30
+}

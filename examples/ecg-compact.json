@@ -1,0 +1,12 @@
+{
+  "name": "ecg-compact",
+  "peak_mv": 5,
+  "offset_mv": 150,
+  "common_mode_min_v": 1.55,
+  "common_mode_max_v": 1.75,
+  "source_ohm_per_leg": 100,
+  "highpass_hz": 0.5,
+  "lowpass_hz": 40,
+  "min_sample_sps": 250,
+  "topology": "ecg"
+}

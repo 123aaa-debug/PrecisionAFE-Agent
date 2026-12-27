@@ -119,10 +119,15 @@ def generate(plan, output):
     if plan.get("board"):
         parameters["previewPath"] = (output / "schematic.png").resolve().as_posix()
     cache = os.getenv("AFE_COMPONENT_CACHE")
+    pool = [p for p in os.getenv("AFE_COMPONENT_POOL","").split(os.pathsep) if p]
+    if pool and cache:
+        raise ValueError("请选择单工程复用或本地组件池其中一种")
+    if pool:
+        cache = pool[0]
     options = []
     if cache and plan.get("board"):
         from native_cache import prepare
-        entry,ids = prepare(cache,plan,output,project)
+        entry,ids = prepare(cache,plan,output,project,pool=pool)
         parameters["cached"] = ids
         options = ["--path",str(entry.resolve())]
     session = cli("open", *options, "--headless", "true")["sessionId"]

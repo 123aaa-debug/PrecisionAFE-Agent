@@ -4,6 +4,7 @@ import csv
 from hashlib import sha256
 import json
 import math
+import re
 from pathlib import Path
 
 from afe import cli, generate
@@ -94,6 +95,26 @@ def _prepare_pcb(output, path):
     if not log["after"]["ok"]:
         raise ValueError("补齐显示设置后 PCB 严格校验仍未通过")
     return len(edits)
+
+
+def _verify_passives(schematic, expected):
+    """Compare solver values with real library attributes independently of the LCSC mapping."""
+    scales = {"":1, "k":1e3, "M":1e6, "n":1e-9, "u":1e-6, "µ":1e-6, "p":1e-12}
+    checked = set()
+    for component in schematic["netlist"]["components"].values():
+        props = component["props"]
+        ref = props["Designator"]
+        if not re.fullmatch(r"[RC]\d+",ref):
+            continue
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)([kMnµup]?)(Ω|F)",props.get("Value",""))
+        if (not match or ref not in expected or ref in checked
+                or match[3]!=("Ω" if ref[0]=="R" else "F")
+                or not math.isclose(float(match[1])*scales[match[2]],expected[ref],rel_tol=1e-9)):
+            raise ValueError("计算值与原生元件不符 "+ref)
+        checked.add(ref)
+    if checked!=expected.keys():
+        raise ValueError("阻容计算值清单不完整")
+    return len(checked)
 
 
 def _bom(output, schematic, part_ids, placement):
@@ -198,6 +219,8 @@ def _engineering(plan, output, status, audit_manufacturing):
     try:
         manufacturing = audit_manufacturing(output, board)
         manufacturing["bom_matches"] = _bom(output,sch,part_ids,placement)
+        if "values_si" in plan:
+            manufacturing["value_matches"] = _verify_passives(sch,plan["values_si"])
     except Exception as exc:
         _save(output/"manufacturing-check.json",dict(passed=False,error=str(exc)))
         raise
@@ -217,7 +240,7 @@ def _engineering(plan, output, status, audit_manufacturing):
             raise ValueError(result.get("error") or f"{name} 验收未通过")
 
 
-def build(plan, output: Path, without_eda, audit_manufacturing):
+def build(plan, output: Path, without_eda, audit_manufacturing, *, firmware=True, renderer=None):
     """Called by agent.deliver only after creating a new output directory."""
     if any((output/key).exists() for key in ("eda","eda-diagnostics","firmware","release.json","bench.csv")):
         raise ValueError("拒绝在已有工程或交付目录中生成")
@@ -232,7 +255,10 @@ def build(plan, output: Path, without_eda, audit_manufacturing):
         writer.writerows([*test,*([""]*10)] for test in plan["bench"])
     errors = []
     if not without_eda:
-        for name, task, args in (("固件",_firmware,()), ("工程",_engineering,(audit_manufacturing,))):
+        tasks = [("工程",_engineering,(audit_manufacturing,))]
+        if firmware:
+            tasks.insert(0, ("固件",_firmware,()))
+        for name, task, args in tasks:
             try:
                 task(plan,output,status,*args)
             except Exception as exc:
@@ -247,7 +273,7 @@ def build(plan, output: Path, without_eda, audit_manufacturing):
     _save(output/"release.json",status)
     manifest = output/"sha256.json"
     _save(manifest,{})
-    (output/"report.html").write_text(render(plan,output,status),encoding="utf-8")
+    (output/"report.html").write_text((renderer or render)(plan,output,status),encoding="utf-8")
     _save(manifest,{path.relative_to(output).as_posix():sha256(path.read_bytes()).hexdigest()
                     for path in sorted(output.rglob("*")) if path.is_file() and path != manifest})
     return not errors

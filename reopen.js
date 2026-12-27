@@ -24,9 +24,9 @@ if(parts){
   const diff=[...new Set([...Object.keys(expected),...Object.keys(schNets)])].filter(n=>
     expected[n]?.sort().join()!==schNets[n]?.sort().join());
   const checks=await eda.sch_Drc.check(true,false,true);
-  const unexpected=checks.filter(c=>c.rule!=="CHECKFLOATPIN"||
+  const libraryWarnings=checks.filter(c=>__CLI__.args.localLibrary && c.type==="warn" && c.rule==="ATTRMATCHCODE"); const unexpected=checks.filter(c=>!libraryWarnings.includes(c)).filter(c=>c.rule!=="CHECKFLOATPIN"||
       !c.primitives.every(p=>floating.includes(p.designator+"."+p.name)));
-  schematic={nets:diff,missing:Object.keys(ids),mismatches,checks,unexpected,
+  schematic={nets:diff,missing:Object.keys(ids),mismatches,checks,libraryWarnings,unexpected,
     passed:!(diff.length||Object.keys(ids).length||mismatches.length||unexpected.length)};
 }
 const tab=await eda.dmt_EditorControl.openDocument(node.pcb.uuid);

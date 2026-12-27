@@ -5,6 +5,9 @@ const node = info.data.find(entry => entry.pcb?.uuid && entry.schematic?.uuid);
 const tab = await eda.dmt_EditorControl.openDocument(node.pcb.uuid);
 if (!tab || !await eda.dmt_EditorControl.waitForDocumentReady(tab)) throw Error("PCB document not ready");
 if (!await eda.dmt_EditorControl.activateDocument(tab)) throw Error("Cannot activate PCB");
+const routes = __CLI__.args.routes;
+if (routes && board.layers===4 && (!await eda.pcb_Layer.setTheNumberOfCopperLayers(4) || await eda.pcb_Layer.getTheNumberOfCopperLayers() !== 4))
+  throw Error("Four-layer setup failed");
 const mil = mm => Math.round(mm / 0.0254 * 1000) / 1000;
 const w = mil(board.width_mm), h = mil(board.height_mm);
 const rectangle = eda.pcb_MathPolygon.createPolygon([0, 0, "L", w, 0, w, h, 0, h, 0, 0]);
@@ -16,6 +19,12 @@ for (const [i, [x, y]] of board.mounting_holes_mm.entries()) {
   const pad = await eda.pcb_PrimitivePad.create(12, `MH${i + 1}`, mil(x), mil(y), 0,
     ["ELLIPSE", diameter, diameter], "", ["ROUND", diameter], 0, 0, 0, false, 0);
   if (!pad) throw Error(`Mounting hole ${i + 1} was not created`);
+  holeIds.push(pad.getState_PrimitiveId());
+}
+for (const [x,y,d] of board.locating_holes_mm ?? []) {
+  const pad=await eda.pcb_PrimitivePad.create(12,"KEY",mil(x),mil(y),0,
+    ["ELLIPSE",mil(d),mil(d)],"",["ROUND",mil(d)],0,0,0,false,0);
+  if (!pad) throw Error("Connector locating hole was not created");
   holeIds.push(pad.getState_PrimitiveId());
 }
 if (!await eda.pcb_Document.importChanges(node.schematic.uuid, true)) throw Error("Schematic import failed");
@@ -59,7 +68,12 @@ for (const component of await eda.pcb_PrimitiveComponent.getAll()) {
     }
     silkReadback.push({ reference, xMm, yMm, rotation: 0 });
   }
-  if (board.top_tracks) {
+  if (routes) {
+    const mark=(await eda.pcb_PrimitiveAttribute.getAll(id)).find(a=>a.getState_Key()==="Designator");
+    if (!mark || !await eda.pcb_PrimitiveAttribute.modify(mark.getState_PrimitiveId(),{valueVisible:false,keyVisible:false}))
+      throw Error("Silk "+reference);
+  }
+  if (routes || board.top_tracks) {
     for (const pad of await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id)) {
       padLocation[`${reference}.${pad.getState_PadNumber()}`] = {
         x: pad.getState_X(), y: pad.getState_Y(), net: pad.getState_Net(),
@@ -120,6 +134,44 @@ for (const [net,from,to,xMm,path,exit] of board.bridges ?? []) {
 await eda.pcb_Document.save();
 
 let routing;
+let groundPlane = false;
+if (routes) {
+  for (const [ref,[net,x,y]] of Object.entries(routes.pads)) {
+    const pad=padLocation[ref];
+    if (!pad || (pad.net||"")!==net || Math.hypot(pad.x-mil(x),pad.y-mil(y))>.6)
+      throw Error("Pad readback "+ref+" "+JSON.stringify([net,x,y,pad]));
+  }
+  for (const [n,x,y] of routes.vias)
+    if (!await eda.pcb_PrimitiveVia.create(n,mil(x),mil(y),12,24)) throw Error("Via "+n);
+  for (const [i,[n,z,x,y,u,v]] of routes.lines.entries())
+    if (!await eda.pcb_PrimitiveLine.create(n,z,mil(x),mil(y),mil(u),mil(v),routes.widths_mil?.[i] ?? (i>=routes.first_power ? 9 : 6.3),true)) throw Error("Track "+n);
+  for (const [n,z,x1,x2,y1=.5,y2=board.height_mm-.5] of routes.planes) {
+    const a=mil(x1),b=mil(x2),y=mil(y1),t=mil(y2);
+    const polygon=eda.pcb_MathPolygon.createPolygon(routes.plane_paths?.[n]?.map(v=>v==="L"?v:mil(v)) ?? [a,y,"L",b,y,b,t,a,t,a,y]);
+    if (!await eda.pcb_PrimitivePour.create(n,z,polygon,"solid",false,n,1,8,false)) throw Error("Plane "+n);
+  }
+  const filled=await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+  groundPlane=Array.isArray(filled)&&filled.length>=routes.planes.length;
+  const lines=await eda.pcb_PrimitiveLine.getAll();
+  const vias=await eda.pcb_PrimitiveVia.getAll();
+  // LCEDA merges collinear neighbours and splits tee joints. Require complete interval coverage.
+  const mismatches=routes.lines.filter(([n,z,x,y,u,v])=>{
+    const dx=u-x,dy=v-y,len=Math.hypot(dx,dy);
+    const ranges=[];
+    for (const l of lines) {
+      if (l.getState_Net()!==n || l.getState_Layer()!==z) continue;
+      const a=l.getState_StartX()*.0254-x,b=l.getState_StartY()*.0254-y;
+      const c=l.getState_EndX()*.0254-x,d=l.getState_EndY()*.0254-y;
+      if (Math.max(Math.abs(dx*b-dy*a),Math.abs(dx*d-dy*c))>.002*len) continue;
+      ranges.push([(dx*a+dy*b)/len,(dx*c+dy*d)/len].sort((a,b)=>a-b));
+    }
+    let reached=0;
+    for(const [a,b] of ranges.sort((a,b)=>a[0]-b[0])) if(a<reached+.002) reached=Math.max(reached,b);
+    return reached<len-.002;
+  });
+  routing={state:"completed",partial:!!mismatches.length||vias.length!==routes.vias.length,
+    lines:lines.length,vias:vias.length,mismatches,fills:filled?.length,stack:await eda.pcb_Layer.getStackup()};
+} else {
 try {
   const { jobId } = await eda.pcb_Document.startAutoRouting({ optimization: 2, existingPrimitiveMode: "keep",
     engineConfig: { keepExisting: true, layers: [{ id: 1, dir: "H" }, { id: 2, dir: "V" }],
@@ -140,7 +192,6 @@ try {
 } catch (error) {
   routing = { state: "failed", reason: error.message };
 }
-let groundPlane = false;
 if (routing?.state === "completed" && !routing.partial) {
   const edge = mil(0.5);
   const copper = eda.pcb_MathPolygon.createPolygon([
@@ -151,6 +202,7 @@ if (routing?.state === "completed" && !routing.partial) {
   if (board.zones && !await eda.pcb_PrimitivePour.create("GND", 1, copper, "solid", false, "GND top", 1, 10, false)) throw Error("Cannot create top GND pour");
   const filled = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
   groundPlane = Array.isArray(filled) && filled.length > 0;
+}
 }
 const drc = await eda.pcb_Drc.check(true, false, true);
 const ratlines = await eda.pcb_Document.getRatlines();
@@ -208,7 +260,6 @@ const preview = Boolean(image?.size && await eda.sys_FileSystem.saveFileToFileSy
 return {
   boardSizeMm: [board.width_mm, board.height_mm], outline: outline.getState_Polygon().getSource(),
   holeIds, components: components.length, netlistVerified: true, routing, drc,
-  unrouted, passed, exported, preview, groundPlane, analogLengths, placementReadback, layoutIssues,
+  unrouted, ratlines: routes ? ratlines : undefined, passed, exported, preview, groundPlane, analogLengths, placementReadback, layoutIssues,
   controlledRoutes, silkReadback, padLocation,
 };
-

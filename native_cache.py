@@ -59,11 +59,14 @@ def _board(text):
                          (a["type"]=="ATTR" and b["parentId"] in components)])
 
 
-def prepare(source,plan,output,project):
+def prepare(source,plan,output,project,*,pool=None):
     source=Path(source).resolve(strict=True)
     prev=json.loads((source/"design.json").read_text("utf-8-sig"))
     signature=lambda p:{r:[code,nets,*rot] for r,code,x,y,nets,*rot in p["parts"]}
-    if prev["input"]!=plan["input"] or signature(prev)!=signature(plan):
+    if pool:
+        from component_pool import inventory, sheet, blank_board
+        stock = inventory(pool)
+    elif prev["input"]!=plan["input"] or signature(prev)!=signature(plan):
         raise ValueError("缓存料号、方向或引脚映射不匹配，请使用同一 BOM 或系统库")
     base=source/"eda"
     index,=base.glob("*.eprj3")
@@ -88,9 +91,13 @@ def prepare(source,plan,output,project):
             target=entry
             text=json.dumps(meta,ensure_ascii=False,indent=2)
         elif path.suffix==".esch2":
-            text,ids=_sheet(text,plan["parts"])
+            if pool:
+                record["instances"] = {}
+                text,ids=sheet(text,plan["parts"],stock,record["instances"])
+            else:
+                text,ids=_sheet(text,plan["parts"])
         elif path.suffix==".epcb2":
-            text=_board(text)
+            text=blank_board(text) if pool else _board(text)
         for old,new in mapping.items():
             text=text.replace(old,new)
         target.parent.mkdir(exist_ok=True,parents=True)

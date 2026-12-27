@@ -3,6 +3,8 @@
 import math
 import re
 
+import ecg_compact
+
 from afe import ADC_RANGES, SAMPLE_RATES
 from layout import validate_layout
 
@@ -16,8 +18,8 @@ FIELDS = {
     "highpass_hz": "Desired analog high-pass -3 dB cutoff in Hz",
     "lowpass_hz": "Desired analog low-pass -3 dB cutoff in Hz",
     "min_sample_sps": "Minimum requested ADS1115 sample rate in SPS",
-    "board_width_mm": "Required rectangular PCB width in mm",
-    "board_height_mm": "Required rectangular PCB height in mm",
+    "board_width_mm": "Fixed PCB width in mm. Omit both dimensions for compact layout.",
+    "board_height_mm": "Fixed PCB height in mm. Omit both dimensions for compact layout.",
 }
 RESISTORS = {1000: "C21190", 3900: "C23018", 4700: "C23162",
              5100: "C23186", 10000: "C25804", 20000: "C4184",
@@ -27,6 +29,11 @@ CAPACITORS = {100e-9: "C14663", 1e-6: "C15849", 10e-6: "C15850"}
 
 
 def design_ecg(spec):
+    if isinstance(spec,dict) and len({"board_width_mm","board_height_mm"} & spec.keys()) == 1:
+        raise ValueError("板宽和板高须同时指定，或同时省略以使用紧凑布局")
+    if isinstance(spec,dict) and not {"board_width_mm","board_height_mm"} & spec.keys():
+        w,h = ecg_compact.DEFAULT_SIZE
+        spec = dict(spec,board_width_mm=w,board_height_mm=h)
     if not isinstance(spec, dict) or not FIELDS.keys() <= spec.keys():
         raise ValueError("需要完整的心电模拟器规格")
     if spec.keys() - FIELDS.keys() - {"name"}:
@@ -49,8 +56,8 @@ def design_ecg(spec):
     hp_target = number("highpass_hz", 0.015, 2)
     lp_target = number("lowpass_hz", 12, 180)
     min_sps = number("min_sample_sps", 8, 860)
-    width = number("board_width_mm", 50, 80)
-    height = number("board_height_mm", 36, 60)
+    width = number("board_width_mm", 36, 80)
+    height = number("board_height_mm", 26, 60)
     peak = signal + offset
     hp_hz, hp_r, hp_c = nearest_pole(hp_target, (100000, 330000, 1000000), (1e-6, 10e-6))
     lp_hz, lp_r, lp_c = nearest_pole(lp_target, (1000, 3900, 4700, 5100), (1e-6, 10e-6))
@@ -100,6 +107,22 @@ def design_ecg(spec):
         "scope": "ECG simulator only. Analog results are nominal. Verify clipping, settling, "
                  "noise, component tolerances, and ADC response on the bench.",
     }
+    if plan["board"].get("compact_ecg"):
+        modules = plan["schematic_layout"]["modules"]
+        modules[3][2] = ["U1","J2"]
+        modules[5][2].remove("C7")
+        modules.append(["07  ADC BYPASS / I2C PULL-UPS", [850,225,1120,400],["C7","R8","R9"]])
+        for _,bounds,_ in modules[4:]:
+            bounds[1],bounds[3] = 210,410
+        for row in plan["parts"]:
+            if row[0] in ("C7","R8","R9"):
+                row[2:4] = [985,{"C7":350,"R8":305,"R9":260}[row[0]]]
+            elif row[0]=="J2":
+                row[2:4] = [1010,510]
+            elif row[0]=="U4":
+                row[3] = 300
+            elif row[0]=="C2":
+                row[2] = 765
     validate_layout(plan)
     return plan
 
@@ -128,6 +151,9 @@ def schematic_layout():
 
 def board_plan(w, h):
     """Place one left-to-right analog strip and a compact bias row on a 0.25 mm grid."""
+    if w < 50 or h < 36:
+        return ecg_compact.board_plan(w,h)
+
     def grid(value):
         return round(value * 4) / 4
 

@@ -63,6 +63,21 @@ const expected = {};
 const layout = plan.schematic_layout;
 const directPins = new Set(layout?.links.flatMap(([, a, b]) => [a, b]));
 const pinLocation = new Map();
+if (__CLI__.args.verifyExisting && cached) {
+  const read = JSON.parse(await eda.sch_Netlist.getNetlist("JLCEDA")).components;
+  const prior=Object.fromEntries(Object.values(read).map(c=>[c.props.Designator,c.pinInfoMap]));
+  for (const [r,,,,pins] of parts) {
+    for (const [i,n] of Object.entries(pins)) {
+      (expected[n]??=[]).push(r+"."+i);
+      if (layout?.wires || prior[r]?.[i]?.net || directPins.has(r+"."+i)) continue;
+      const pin=checked(await eda.sch_SourcePin.getGeometry({...context,primitiveId:cached[r]}),"Missing pin geometry "+r).find(p=>p.pinNumber===i);
+      const x=pin.x+(pin.side==="left"?-30:30),y=pin.y;
+      checked(await eda.sch_SourcePrimitiveWire.add({...context,line:[pin.x,y,x,y],net:n}),"Recover wire "+r);
+      checked(await eda.sch_SourcePrimitiveAttribute.addNetLabel({...context,net:n,x,y,rotation:pin.side==="left"?180:0}),"Recover label "+r);
+    }
+  }
+  checked(await eda.sch_SourceDocument.waitForPersistReady({projectId:id,timeoutMs:20000}),"Flush recovered labels");
+} else {
 for (const [ref, lcsc, x, y, nets, rotation = 0] of parts) {
   if (!cached && !library.has(lcsc)) {
     const hits = await eda.lib_Device.search(lcsc);
@@ -81,7 +96,7 @@ for (const [ref, lcsc, x, y, nets, rotation = 0] of parts) {
     ...context, primitiveId: placed.primitiveId, key: "Name", valueVisible: true,
     x: x - 86, y: y - 39, rotation: 0,
   }), "Cannot align amplifier caption");
-  if (passive) checked(await eda.sch_SourcePrimitiveComponent.updateAttribute({
+  if (passive && plan.input !== "eeg8" && plan.input !== "coin_ntc") checked(await eda.sch_SourcePrimitiveComponent.updateAttribute({
     ...context, primitiveId: placed.primitiveId, key: "Name",
     valueVisible: true, x: x - 10, y: y - 14, rotation: 0,
   }), `Cannot show value of ${ref}`);
@@ -94,8 +109,8 @@ for (const [ref, lcsc, x, y, nets, rotation = 0] of parts) {
     const terminal = `${ref}.${pinNumber}`;
     pinLocation.set(terminal, pin);
     (expected[net] ??= []).push(terminal);
-    if (directPins.has(terminal)) continue;
-    const step = layout ? 30 : 20;
+    if (directPins.has(terminal) || (plan.input === "eeg8" && /^C[1-8]$/.test(ref))) continue;
+    const step = plan.input === "eeg8" ? 15 : layout ? 30 : 20;
     const d = { right: [step, 0], top: [0, step], left: [-step, 0], bottom: [0, -step] }[pin.side];
     if (!d) throw Error(`Missing orthogonal pin ${ref}.${pinNumber}`);
     const turn = plan.input === "photo" && (pin.side === "top" || pin.side === "bottom");
@@ -117,6 +132,15 @@ for (const [net, a, b, waypoints] of layout?.links ?? []) {
     throw Error(`Direct schematic link is not left-to-right: ${a} → ${b}`);
   }
   const jog = Math.round((start.x + end.x) / 10) * 5;
+  if (plan.input === "eeg8" && waypoints) {
+    const i = Number(b.split(".")[1])-1;
+    const tee = pinLocation.get("C"+(1+Math.floor(i/2))+"."+(1+i%2));
+    if (tee.x !== waypoints[0][0] || tee.y !== start.y || tee.y !== end.y)
+      throw Error("Invalid filter junction "+JSON.stringify({tee,start,end}));
+    for(const line of [[start.x,start.y,tee.x,tee.y],[tee.x,tee.y,end.x,end.y]])
+      checked(await eda.sch_SourcePrimitiveWire.add({...context,line,net}), "EEG junction "+net);
+    continue;
+  }
   const line = waypoints ? [start.x,start.y,...waypoints.flat(),end.x,end.y] : start.y === end.y
     ? [start.x, start.y, end.x, end.y]
     : [start.x, start.y, jog, start.y, jog, end.y, end.x, end.y];
@@ -133,9 +157,28 @@ for (const [label, [left, bottom, right, top]] of layout?.modules ?? []) {
   }), `Cannot label schematic module ${label}`);
 }
 
+if (plan.input==="air8") {
+  const notes=["AIR8    /    40K","40 kHz   •   AIR ONLY","8 TX   /   8 RX","SEPARATE ARRAYS","NO HUMAN USE","","J19   /   5V 1A","1    +5V","2    GND","J21   /   USB-C","UART   115200","","J17   /   JTAG","1V8 TARGET ONLY","NO 3V3 PROBE","","U32   /   NPU","MCXN947VKLT","J22   /   SWD","3 MHz   MODE 0","","J18   /   VIDEO","DVI RGB   480p","NO AUDIO OR DDC","","SAMPLING","12 BIT x 8","600 kS/s EACH","SD0 ... SD7","TWO SYNC GROUPS","","TX0 ... TX7","5 V VIA 680R","PASSIVE LOAD","3.3 nF MAX"];
+  for (const [i,text] of notes.entries()) if (text)
+    checked(await eda.sch_SourcePrimitiveText.add({...context,x:3460,y:1510-40*i,text}),"Interface note");
+}
+if (plan.input==="eeg8") {
+  for(const [x,y,text] of [
+    [610,335,"SPI2 MODE 1    /    DRDY FALLING"],
+    [610,315,"INTERNAL CLOCK    /    START BY COMMAND"],
+    [610,295,"SIMULATOR ONLY    /    NO HUMAN USE"],
+    ...(plan.power?[[970,752,plan.power.port==="usb_c"?"J2    5 V   USB-C   /   POWER ONLY":"J2    6 V   DC   /   + CENTRE"],
+    [970,722,"J5    1S   /   BAT+   TS   GND"],[970,692,"PROTECTED PACK ONLY"],
+    [970,662,"NO HUMAN CONNECTION"]]:[[970,768,"J2    REGULATED POWER"]]),[970,623,"J3    USART3    /    3V3"],
+    [970,478,"J4    SWD    /    VTREF"],[970,318,"J1    N THEN P    /    CH8 TO CH1"],
+    [30,21,"EEG 08     /     DIFFERENTIAL ACQUISITION                                      ADS1299IPAGR     +     STM32F405RGT6                                     REV "+(plan.power?"C":"A")]])
+    checked(await eda.sch_SourcePrimitiveText.add({...context,x,y,text}),"Interface note");
+}
 checked(await eda.sch_SourceDocument.waitForPersistReady({ projectId: id, timeoutMs: 20000 }),
   "Cannot flush schematic to disk");
-const barrier = await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 15000 });
+if (__CLI__.args.persistOnly) return {persisted:true};
+}
+const barrier = await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: plan.input==="air8" ? 60000 : 15000 });
 if (!barrier?.ok) throw Error("Schematic changes did not settle");
 if (layout) {
   const boxes = await eda.sch_PrimitiveRectangle.getAll();
@@ -169,8 +212,8 @@ const checks = await eda.sch_Drc.check(true, false, true);
 const allowed = plan.floating ?? ["U1.2","U1.6","U1.7"];
 const unexpectedChecks = checks.filter(check => check.rule !== "CHECKFLOATPIN"
   || !check.primitives.every(p => allowed.includes(p.designator+"."+p.name)));
-if (previewPath && !unexpectedChecks.length) {
-  const png = await eda.sch_ManufactureData.getPngFile("schematic", { width: 1600 });
+if (previewPath && (plan.input==="air8" || !unexpectedChecks.length || plan.input === "eeg8" || plan.input === "coin_ntc")) {
+  const png = await eda.sch_ManufactureData.getPngFile("schematic", { width: plan.input === "air8" ? 6000 : plan.input === "eeg8" ? (plan.power?4800:3200) : 1600 });
   if (!png || !(await eda.sys_FileSystem.saveFileToFileSystem(previewPath, png))) {
     throw Error("Cannot save schematic preview");
   }
@@ -178,4 +221,3 @@ if (previewPath && !unexpectedChecks.length) {
 return { project, page: page.name, projectRoots: await eda.sys_FileSystem.getProjectsPaths(),
   expected, actual, netlistVerified: true, netlist, checks, unexpectedChecks,
   modules: layout?.modules.map(([label]) => label) ?? [], wiredLinks: layout?.links ?? [] };
-

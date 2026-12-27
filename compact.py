@@ -38,10 +38,18 @@ def audit_layout(plan, pcb):
     """Accept only read-back geometry. A pad gap is not routed copper length."""
     b = plan["board"]
     pos = {p["reference"]:[p["xMm"],p["yMm"],p["angle"]] for p in pcb["placementReadback"]}
-    validate_floorplan(b)
+    linear = b.get("placement_model")=="linear"
+    if not linear:
+        validate_floorplan(b)
+    else:
+        from layout import validate_layout
+        validate_layout({**plan, "board":{**b, "placement_mm":pos}})
     if pos.keys()!=b["placement_mm"].keys():
         raise ValueError("布局读回不完整")
-    geometry = measure(b,pos,{r:c for r,c,*_ in plan["parts"]})
+    references = None
+    if "density_limits" in b and "reference_xy_mm" in b:
+        references = {p["reference"]:[p["xMm"],p["yMm"]] for p in pcb.get("silkReadback",[])}
+    geometry = measure(b,pos,{r:c for r,c,*_ in plan["parts"]},references)
     gates = geometry.pop("gates")
     def check(name, value, limit, unit="mm", source="PCB 焊盘坐标"):
         gates.append(dict(domain="布局",name=name+" ≤",value=value,limit=limit,
@@ -52,13 +60,19 @@ def audit_layout(plan, pcb):
         if not a["net"] or a["net"]!=c["net"]:
             raise ValueError("近端焊盘网络错误 "+first+" / "+last)
         check(first+" → "+last, .0254*dist([a["x"],a["y"]],[c["x"],c["y"]]), bound)
-    for bank in b["aligned_banks"]:
+    for bank in b.get("aligned_banks",[]):
         delta=min(max(pos[r][i] for r in bank)-min(pos[r][i] for r in bank) for i in (0,1))
         check("/".join(bank)+" 轴线偏差",delta,.02,source="元件中心读回")
     for net,limit in b["max_route_mm"].items():
         check(net+" 总铜长",.0254*pcb["analogLengths"][net],limit,source="PCB 网络读回")
     w,h = b["width_mm"], b["height_mm"]
     usable = geometry["usable_mm2"]
+    if linear:
+        for ref in b["connector_drills"]:
+            x,y,_ = pos[ref]
+            check(ref+" 接口到板边",min(x,y,w-x,h-y),7,source="元件中心读回")
+        return dict(passed=all(g["margin"]>=0 for g in gates), gates=gates, area_mm2=w*h, **geometry,
+                    notes=["封装、接插件位置、近端焊盘距离与优先网铜长按编辑器读回核对。"])
     m1 = (80 if plan["input"]=="pt100" else 82)*46
     check("相对首版面积",w*h/m1*100,80,"%", "M1 同功能板框，规划至少压缩 20%")
     notes = [f"四个功能区，{len(pos)} 件。扣除四处安装孔半径加 2 mm 禁放圈，可用面积 {usable:.1f} mm²，"

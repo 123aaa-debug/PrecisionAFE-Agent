@@ -1,0 +1,7 @@
+{
+  "name":"AIR8-P", "topology":"air8", "tx_channels":8, "rx_channels":8,
+  "carrier_hz":40000, "tx_cap_nf":3.3, "echo_peak_mv":35, "source_ohm":2000,
+  "min_gain":25, "sample_sps":600000, "pitch_mm":11.5, "max_range_mm":400,
+  "ambient_max_c":35, "core_ma":150, "npu_ma":80, "layers":4, "pixel_mhz":25.2,
+  "spi_mhz":3, "human_connection":false
+}

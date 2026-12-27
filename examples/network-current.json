@@ -1,0 +1,44 @@
+{
+  "topology": "network",
+  "name": "current-monitor",
+  "drive": "current",
+  "bias": 0,
+  "amplitude": 0.0001,
+  "source_ohm": [
+    5000000.0,
+    10000000.0
+  ],
+  "load_ohm": [
+    800000.0,
+    1000000.0
+  ],
+  "structures": [
+    "auto-passive"
+  ],
+  "targets": [
+    {
+      "hz": [
+        0,
+        10
+      ],
+      "min_gain": 9500,
+      "max_gain": 10500
+    },
+    {
+      "hz": [
+        10000,
+        20000
+      ],
+      "min_gain": 0,
+      "max_gain": 1000
+    }
+  ],
+  "max_input_v": 1.2,
+  "max_output_v": 1.2,
+  "ambient_max_c": 50,
+  "max_hotspot_c": 55,
+  "theta_c_w": 500,
+  "max_power_mw": 2,
+  "board_width_mm": 40,
+  "board_height_mm": 30
+}

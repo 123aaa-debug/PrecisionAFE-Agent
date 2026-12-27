@@ -1,0 +1,7 @@
+{
+  "topology": "eeg8", "name": "EEG8-A",
+  "peak_uv": 500, "offset_mv": 100, "source_ohm_per_leg": 500,
+  "common_mode_min_v": 2.3, "common_mode_max_v": 2.7,
+  "bandwidth_hz": 45, "max_loss_db": 0.15, "ambient_max_c": 45,
+  "min_sample_sps": 500
+}

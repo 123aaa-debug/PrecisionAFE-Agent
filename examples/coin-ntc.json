@@ -1,0 +1,4 @@
+{
+  "topology":"coin_ntc", "name":"Coin-NTC", "ambient_max_c":35, "meter_mohm":10,
+  "power":{"use":"micropower","charge":false,"runtime_h":3000,"human_connection":false}
+}

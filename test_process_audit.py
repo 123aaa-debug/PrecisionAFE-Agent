@@ -5,10 +5,24 @@ import tempfile
 import unittest
 from zipfile import ZipFile
 
-from process_audit import _copper, _segment_gap, _keepaway, _routing, audit
+from process_audit import _copper, _segment_gap, _keepaway, _routing, _text_drill_gap, audit
 
 
 class ProcessTests(unittest.TestCase):
+    def test_silkscreen_stroke_crosses_drill(self):
+        gerber = """%FSLAX45Y45*%
+%MOMM*%
+%ADD10C,0.15*%
+G04 Text Start*
+G54D10*
+G01X100000Y200000D02*
+G01X300000Y200000D01*
+G04 Text End*"""
+        self.assertAlmostEqual(_text_drill_gap(gerber,{(2,2):.30}),-.225)
+        self.assertAlmostEqual(_text_drill_gap(gerber,{(2,2.5):.30}),.275)
+        with self.assertRaises(ValueError):
+            _text_drill_gap(gerber.replace("G01","G02"),{(2,2):.30})
+
     def test_spacing_crossings_and_endpoints(self):
         self.assertEqual(_segment_gap((0,0),(4,4),(0,4),(4,0)), 0)
         self.assertEqual(_segment_gap((0,0),(1,0),(3,0),(2,0)), 1)

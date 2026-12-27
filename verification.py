@@ -54,7 +54,14 @@ def drill_table(text):
             match = re.match(r"X(-?[\d.]+)Y(-?[\d.]+)",line)
             if not match or tool is None:
                 raise ValueError("钻孔坐标无法识别")
-            table[tool].append(tuple(map(float, match.groups())))
+            center=tuple(map(float, match.groups()))
+            if "G85" in line:
+                slot=re.fullmatch(r"X([-\d.]+)Y([-\d.]+)G85X([-\d.]+)Y([-\d.]+)",line)
+                if not slot:raise ValueError("Malformed G85")
+                x,y,u,v=map(float,slot.groups())
+                if math.hypot(x-u,y-v)<.001:raise ValueError("Zero travel in plated slot")
+                center=(round((x+u)/2,6),round((y+v)/2,6))
+            table[tool].append(center)
     if not table or any(not v for v in table.values()):
         raise ValueError("空钻孔文件")
     return table

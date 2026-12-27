@@ -15,8 +15,9 @@ def validate_layout(plan):
     if not sch["modules"] or ownership != Counter({ref: 1 for ref in parts}):
         raise ValueError("所有器件须归入且只归入一个原理图模块")
     used_rects = []
+    max_x,max_y=sch.get("sheet_bounds",(1170,825))
     for name, (left, bottom, right, top), refs in sch["modules"]:
-        if not (0 < left < right < 1170 and 0 < bottom < top < 825):
+        if not (0 < left < right < max_x and 0 < bottom < top < max_y):
             raise ValueError(f"原理图模块越界：{name}")
         if any(left < r and right > l and bottom < t and top > b for l, b, r, t in used_rects):
             raise ValueError(f"原理图模块重叠：{name}")
@@ -35,6 +36,9 @@ def validate_layout(plan):
                 raise ValueError(f"原理图信号链连接有误：{terminal} / {net}")
             link_pins.add(terminal)
 
+    if 'interface_contract' in plan:
+        from sensor_contract import validate
+        validate(plan)
     placement = board["placement_mm"]
     if placement.keys() != parts.keys() | set(board.get("controller_refs",[])):
         raise ValueError("PCB 摆放表与原理图位号不一致")
@@ -67,6 +71,14 @@ def validate_layout(plan):
             raise ValueError(f"PCB 摆放离板边过近：{ref}")
         if any(dist((x, y), hole) < keepout for hole in holes):
             raise ValueError(f"PCB 器件占用安装孔禁放区域：{ref}")
+    from packing import require_policy, evaluate, enforce
+    auto=require_policy(plan.get('spec',{}),board)
+    if auto and plan.get('input') not in ('coin_ntc','eeg8','air8'):
+        from envelopes import measure
+        geometry = measure(board,placement,{r:c for r,c,*_ in plan["parts"]})
+        for gate in geometry["gates"]:
+            if gate["margin"] < 0:
+                raise ValueError(f'{gate["name"]} {gate["limit"]}，当前 {gate["value"]:.3f}')
     axis = board.get("flow_axis", 0)
     flows = board.get("channel_flows", [board["signal_flow"]])
     if not flows or flows[0] != board["signal_flow"]:
@@ -75,11 +87,13 @@ def validate_layout(plan):
         from compact import validate_floorplan
         validate_floorplan(board)
         flows = []
+    if auto:
+        enforce(board,evaluate(plan))
     for flow in flows:
         if len(flow) < 2 or any(placement[a][axis] >= placement[b][axis] for a, b in zip(flow, flow[1:])):
             raise ValueError("PCB 主信号链必须沿采集方向连续向前")
         span = [placement[ref][1-axis] for ref in flow]
-        if max(span) - min(span) > (17 if axis else 8):
+        if max(span) - min(span) > (12 if plan.get("input") == "eeg8" else (17 if axis else 8)):
             raise ValueError("PCB 主信号链偏离同一布置带")
     for a, b, threshold in board["short_connections_mm"]:
         if dist(placement[a][:2], placement[b][:2]) > threshold:

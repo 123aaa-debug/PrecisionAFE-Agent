@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from adc_capture import samples
-from agent import run_agent
+from agent import run_agent, structured, TOOLS
+from compact import audit_layout
 from ecg import design_ecg
 from layout import validate_layout
 
@@ -19,6 +20,62 @@ def call(name, arguments):
 
 
 class EcgTest(unittest.TestCase):
+    def test_compact_default_from_json_and_tool_call(self):
+        implicit = {k:v for k,v in ARGS.items() if k not in ("board_width_mm","board_height_mm")}
+        plan, _ = structured(implicit)
+        self.assertEqual(plan["analog"], design_ecg(SPEC)["analog"])
+        self.assertEqual(plan["adc"], design_ecg(SPEC)["adc"])
+        board = plan["board"]
+        self.assertEqual((board["width_mm"],board["height_mm"]),(36,26))
+        self.assertEqual(board["mounting_holes_mm"],[[4,4],[32,4],[4,22],[32,22]])
+        self.assertEqual(len(plan["parts"]),24)
+        schema = next(t["function"]["parameters"] for t in TOOLS if t["function"]["name"]=="calculate_ecg")
+        self.assertEqual(set(schema["required"]),implicit.keys())
+        replies = iter([call("calculate_ecg",dict(implicit,board_width_mm=55)),
+                        call("calculate_ecg",implicit),call("approve_candidate",{})])
+        result, trace = run_agent("紧凑 ECG", lambda messages: next(replies))
+        self.assertIn("同时指定",trace[0]["result"]["error"])
+        self.assertEqual(result["board"],board)
+        self.assertFalse(design_ecg(SPEC)["board"].get("compact_ecg"))
+
+    def test_compact_samples_and_limits(self):
+        for name,old,width in [("ecg-compact","ecg-simulator",36),("ecg-compact-wide","ecg-wide",38)]:
+            def load(stem):
+                return json.loads(Path(__file__).with_name("examples").joinpath(stem+".json").read_text("utf8"))
+            plan,_ = structured(load(name))
+            original = design_ecg(load(old))
+            board = plan["board"]
+            self.assertEqual((board["width_mm"],board["height_mm"]),(width,26))
+            self.assertEqual(plan["analog"],original["analog"])
+            self.assertEqual({r:(c,pins) for r,c,_,_,pins,*_ in plan["parts"]},
+                             {r:(c,pins) for r,c,_,_,pins,*_ in original["parts"]})
+            self.assertLess(width*26,.5*original["board"]["width_mm"]*original["board"]["height_mm"])
+            self.assertEqual(len(plan["schematic_layout"]["modules"]),7)
+            self.assertEqual(len(plan["schematic_layout"]["links"]),6)
+        with self.assertRaisesRegex(ValueError,"紧凑 ECG"):
+            design_ecg(dict(SPEC,board_width_mm=42,board_height_mm=26))
+
+    def test_density_enforced_at_planning_and_readback(self):
+        plan = design_ecg(dict(SPEC,board_width_mm=36,board_height_mm=26))
+        board = plan["board"]
+        board["width_mm"] = 40
+        with self.assertRaisesRegex(ValueError,"板框面积"):
+            validate_layout(plan)
+        board["width_mm"] = 36
+        board["density_limits"]["min_fill_percent"] = 25
+        with self.assertRaisesRegex(ValueError,"封装占比"):
+            validate_layout(plan)
+        board["density_limits"]["min_fill_percent"] = 16
+        board["reference_xy_mm"]["J2"] = board["reference_xy_mm"]["R9"]
+        with self.assertRaisesRegex(ValueError,"位号预估间隙"):
+            validate_layout(plan)
+        plan = design_ecg(dict(SPEC,board_width_mm=36,board_height_mm=26))
+        pos = dict(plan["board"]["placement_mm"])
+        pos["R5"] = pos["R6"]
+        pcb = {"placementReadback":[dict(reference=r,xMm=x,yMm=y,angle=a) for r,(x,y,a) in pos.items()]}
+        with self.assertRaisesRegex(ValueError,"封装间隙"):
+            audit_layout(plan,pcb)
+
     def test_front_end_and_adc_configuration(self):
         plan = design_ecg(SPEC)
         analog, adc = plan["analog"], plan["adc"]

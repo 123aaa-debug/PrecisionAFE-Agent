@@ -1,0 +1,19 @@
+{
+  "topology": "eeg8",
+  "name": "EEG8-Power-dc",
+  "peak_uv": 500,
+  "offset_mv": 100,
+  "source_ohm_per_leg": 500,
+  "common_mode_min_v": 2.3,
+  "common_mode_max_v": 2.7,
+  "bandwidth_hz": 45,
+  "max_loss_db": 0.15,
+  "ambient_max_c": 35,
+  "min_sample_sps": 500,
+  "power": {
+    "use": "fixed",
+    "charge": true,
+    "runtime_h": 1.5,
+    "human_connection": false
+  }
+}

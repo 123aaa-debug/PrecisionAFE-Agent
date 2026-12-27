@@ -1,0 +1,49 @@
+{
+  "topology": "network",
+  "name": "ac-monitor",
+  "drive": "voltage",
+  "bias": 0,
+  "amplitude": 1,
+  "source_ohm": [
+    10,
+    100
+  ],
+  "load_ohm": [
+    800000.0,
+    1000000.0
+  ],
+  "structures": [
+    "auto-passive"
+  ],
+  "targets": [
+    {
+      "hz": 0,
+      "min_gain": 0,
+      "max_gain": 0.01
+    },
+    {
+      "hz": [
+        100,
+        500
+      ],
+      "min_gain": 0.75,
+      "max_gain": 1.1
+    },
+    {
+      "hz": [
+        20000,
+        50000
+      ],
+      "min_gain": 0,
+      "max_gain": 0.15
+    }
+  ],
+  "max_input_v": 1.2,
+  "max_output_v": 1.2,
+  "ambient_max_c": 50,
+  "max_hotspot_c": 55,
+  "theta_c_w": 500,
+  "max_power_mw": 2,
+  "board_width_mm": 40,
+  "board_height_mm": 30
+}

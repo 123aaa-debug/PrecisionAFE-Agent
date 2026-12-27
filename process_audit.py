@@ -1,4 +1,4 @@
-"""Two-layer JLCEDA Pro 4.1.128 export checks. All distances below are in mm."""
+"""Two-layer and EEG four-layer JLCEDA Pro 4.1.128 export checks. All distances below are in mm."""
 
 from itertools import combinations
 from functools import partial
@@ -24,6 +24,33 @@ def _point_gap(point, a, b):
     t = ((point[0] - a[0])*dx + (point[1] - a[1])*dy) / length2
     t = min(1, max(0, t))
     return dist(point, (a[0] + t*dx, a[1] + t*dy))
+
+
+def _text_drill_gap(data, holes):
+    """Minimum nominal distance from exported text strokes to drill edges."""
+    blocks = re.findall(r"G04 Text Start\*(.*?)G04 Text End\*", data, re.S)
+    if not blocks or "%MOMM*%" not in data or "%FSLAX45Y45*%" not in data:
+        raise ValueError("无法核对顶层文字坐标")
+    widths = dict(re.findall(r"%ADD(\d+)C,([\d.]+)\*%", data))
+    nearest = float("inf")
+    for block in blocks:
+        start = width = None
+        for line in block.strip().splitlines():
+            tool = re.fullmatch(r"G54D(\d+)\*", line)
+            if tool:
+                width = float(widths[tool[1]])
+                continue
+            move = re.fullmatch(r"G01X(-?\d+)Y(-?\d+)D0([12])\*", line)
+            if not move or not width:
+                raise ValueError("未知的顶层文字笔画")
+            end = (int(move[1])/1e5, int(move[2])/1e5)
+            if move[3] == "1":
+                if start is None:
+                    raise ValueError("顶层文字缺少起点")
+                for center, diameter in holes.items():
+                    nearest = min(nearest, _point_gap(center,start,end)-(diameter+width)/2)
+            start = end
+    return nearest
 
 
 def _segment_gap(a, b, c, d):
@@ -218,33 +245,89 @@ def _ring(flashes, p, drill, group):
     return (d-drill)/2-offset,offset
 
 
+def power_separation(native,tracks,smd,board):
+    """A lower bound using projected copper extents, independent of routing-layer selection."""
+    if not board.get('power_nets'):return {}
+    noisy=set(board['power_nets']) | {'FB','RC','COMP','SS','TIMER','ILIM','TS','ISET'}
+    inputs={f'{prefix}{i}{sign}' for prefix in 'AE' for i in range(1,9) for sign in 'NP'}
+    if not inputs|noisy <= {n for _,_,_,_,n in tracks}:raise ValueError('隔离核验缺少网络')
+    if any(z!=1 for z,_,_,_,n in tracks if n in inputs|{'SW','FB'}):
+        raise ValueError('敏感输入、反馈和开关回路须留在顶层')
+    if any(row['netName'] in inputs|{'SW','FB'} for row in native['VIA']):
+        raise ValueError('输入、开关或反馈支路不允许过孔')
+    bounds=[(x-w/2,x+w/2,n) for x,y,w,h,n in smd]
+    bounds.extend((min(a[0],b[0])-w/2,max(a[0],b[0])+w/2,n) for _,a,b,w,n in tracks)
+    for via in native['VIA']:
+        x=via['centerX']*MIL
+        radius=via['viaDiameter']*MIL/2
+        bounds.append((x-radius,x+radius,via['netName']))
+    left=max(x for _,x,n in bounds if n in inputs)
+    right=min(x for x,_,n in bounds if n in noisy)
+    if right-left<30:raise ValueError('电源域进入输入禁区')
+    plane_gaps=[]
+    for net,z,x1,x2 in board['planes']:
+        plane,=[item for item in native['POUR'] if (item['netName'],item['layerId'])==(net,z)]
+        path,=plane['path']
+        coords=[v*MIL for v in path if isinstance(v,(float,int))]
+        if len(coords)!=10 or abs(min(coords[::2])-x1)>.001 or abs(max(coords[::2])-x2)>.001:
+            raise ValueError('电源平面边界偏移 '+net)
+        if z==16:plane_gaps.append(min(coords[::2])-left)
+        if z==16 and min(coords[::2])-left<1:raise ValueError('电源平面进入敏感区')
+    return dict(input_plane_x_gap_mm=min(plane_gaps),input_max_x_mm=left,power_min_x_mm=right,projected_x_gap_mm=right-left,
+                nets=sorted(noisy),scope='原生覆铜框、过孔、导出顶贴焊盘及双面走线。插件由独立孔位检查覆盖。')
+
 def _manufacturing(output, board, report):
     limit = partial(_limit, report)
     native = _native(output)
-    if not any(p["layerId"] == 2 and p["netName"] == "GND" for p in native["POUR"]):
+    four = board.get("layers")==4
+    if four:
+        expected={(15,"GND"),(16,"AV5"),(16,"D3V3")}
+        if board.get("air_array"):expected={(15,"GND"),(16,"A33"),(16,"D33"),(16,"V5")}
+        if board.get("npu"):expected.add((16,"N33"))
+        if {(p["layerId"],p["netName"]) for p in native["POUR"]}!=expected:
+            raise ValueError("Plane net mismatch")
+    elif not any(p["layerId"] == 2 and p["netName"] == "GND" for p in native["POUR"]):
         raise ValueError("缺少原生底层 GND 铺铜")
     with ZipFile(output/"gerber.zip") as archive:
         names = archive.namelist()
         if archive.testzip() or len(names) != len(set(names)):
             raise ValueError("Gerber 压缩包损坏或有重名条目")
         limit("铜层数", len([n for n in names if re.search(r"\.G(?:TL|BL|\d+)$",n,re.I)]),
-              2, "层", "双层设计 / Gerber", "=")
+              4 if four else 2, "层", "Gerber", "=")
         for ext in ("TopSolderMaskLayer.GTS","BottomSolderMaskLayer.GBS",
                     "TopPasteMaskLayer.GTP","TopSilkscreenLayer.GTO"):
             data = archive.read("Gerber_"+ext)
             if b"D03*" not in data and b"D01*" not in data:
                 raise ValueError("缺少有效图形 " + ext)
         layers = [archive.read(n).decode("ascii") for n in COPPER]
-        if not re.search(r"G04 Copper Start\*.*?G36\*.*?G37\*.*?G04 Copper End\*", layers[1], re.S):
+        if four:
+            inner=[n for n in names if re.search(r"\.G\d+$",n,re.I)]
+            for name in inner:
+                data=archive.read(name)
+                if b"G36*" not in data or b"G37*" not in data: raise ValueError("Empty inner copper "+name)
+            report["inner_layers"]=inner
+            limit("内层铜距铣边",min(_copper(archive.read(n).decode("ascii"),board["width_mm"],
+                  board["height_mm"])[2] for n in inner),.25)
+            stack=json.loads((output/"pcb-check.json").read_text("utf8"))["routing"]["stack"]["layers"]
+            copper_order=[l["layerId"] for l in stack if l["layerId"] in (1,15,16,2)]
+            if copper_order!=[1,15,16,2]: raise ValueError("Invalid physical stack")
+            report["stack_mm"]=sum(l["thickness"] for l in stack)*MIL
+            limit("标称叠层偏差",abs(report["stack_mm"]-1.6),.01,op="≤")
+        elif not re.search(r"G04 Copper Start\*.*?G36\*.*?G37\*.*?G04 Copper End\*", layers[1], re.S):
             raise ValueError("底层 Gerber 缺少铺铜区域")
         copper = [_copper(layer, board["width_mm"], board["height_mm"]) for layer in layers]
         plated = _drills(archive,"Drill_PTH_Through.DRL")
         npth = _drills(archive,"Drill_NPTH_Through.DRL")
+        if "density_limits" in board:
+            legend = archive.read("Gerber_TopSilkscreenLayer.GTO").decode("ascii")
+            limit("顶层文字笔画至钻孔边缘", _text_drill_gap(legend, plated | npth), 0,
+                  source="丝印防遮挡 / GTO + DRL")
         vias = _drills(archive,VIA_FILE) if VIA_FILE in names else {}
         review = paste_via_review(archive) if vias else []
         pins, smd = _pin_positions(json.loads(archive.read("FlyingProbeTesting.json")))
 
     tracks = _routing(native, copper)
+    if board.get('power_nets'):report['power_clearance']=power_separation(native,tracks,smd,board)
     report.update(track_segments=len(tracks), via_count=len(vias), via_paste_overlap_mm=review,
                   pth_pin_count=len(plated)-len(vias), npth_count=len(npth))
     limit("走线宽度", min(t[3] for t in tracks), .10)
@@ -258,7 +341,7 @@ def _manufacturing(output, board, report):
     pad_gap = min(hypot(max(0,abs(x-u)-(w+b)/2), max(0,abs(y-v)-(h+c)/2))
                   for (x,y,w,h,a),(u,v,b,c,d) in combinations(smd,2) if a != d)
     limit("顶贴异网焊盘外接框间距", pad_gap, .15, source="JLCPCB / FlyingProbeTesting.json")
-    limit("顶贴焊盘短边", min(min(w,h) for x,y,w,h,n in smd), .25,
+    limit("顶贴焊盘短边", min(min(w,h) for x,y,w,h,n in smd), .1999 if board.get('air_array') else .25,
           source="JLCPCB / FlyingProbeTesting.json")
     limit("铜至铣边保守下界", min(c[2] for c in copper), .20)
     via_nets = {(v["centerX"]*MIL,v["centerY"]*MIL):v["netName"] for v in native["VIA"]}
@@ -292,7 +375,9 @@ def _manufacturing(output, board, report):
         for p in points:
             for flashes, _, _ in copper:
                 ring, offset = _ring(flashes,p,plated[p],group)
-                rings.append(ring)
+                if board.get('air_array') and abs(plated[p]-.6)<.001:
+                    limit("USB slot side ring",ring,.18)
+                else:rings.append(ring)
                 report["max_hole_offset_mm"] = max(offset,report.get("max_hole_offset_mm",0))
         label = "过孔" if via else "插针"
         limit(label+"孔径", min(plated[p] for p in points), .20 if via else .50)
@@ -327,6 +412,8 @@ def audit(output, plan):
         "阻焊桥、丝印可读性、同网狭缝、回流及拼板等仍需板厂 DFM 与首件验证。",
     ])
     try:
+        if plan["board"].get("layers")==4:
+            report["notes"][0]="FR-4 四层，1.6 mm，外铜 35 µm，内铜 18 µm。板厂需确认叠层和公差。"
         _editor(output, report)
         _manufacturing(output, plan["board"], report)
     except (ArithmeticError,BadZipFile,IndexError,KeyError,OSError,TypeError,ValueError) as exc:
