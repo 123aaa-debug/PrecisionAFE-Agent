@@ -49,7 +49,7 @@ for (const component of await eda.pcb_PrimitiveComponent.getAll()) {
     const mark = (await eda.pcb_PrimitiveAttribute.getAll(id)).find(a => a.getState_Key() === "Designator");
     if (!mark) throw Error(`No editable designator for ${reference}`);
     const placed = await eda.pcb_PrimitiveAttribute.modify(mark.getState_PrimitiveId(), {
-      x: mil(labelX), y: mil(labelY), alignMode: 5, rotation: 0, fontSize: mil(0.95),
+      x: mil(labelX), y: mil(labelY), alignMode: 5, rotation: 0, fontSize: mil(board.silk_mm ?? 0.95),
       lineWidth: 6, valueVisible: true, keyVisible: false,
     });
     if (!placed) throw Error(`Could not align designator ${reference}`);
@@ -83,18 +83,38 @@ for (const [label, x, y, mmSize = 1.15] of board.silkscreen ?? []) {
     throw Error(`Could not place PCB silkscreen: ${label}`);
   }
 }
-for (const [net, from, to, landingMm = 0] of board.top_tracks ?? []) {
+for (const [net, from, to, landingMm = 0, path] of board.top_tracks ?? []) {
   const a = padLocation[from], b = padLocation[to];
   if (a?.net !== net || b?.net !== net) throw Error(`Unexpected pad assignment for ${net}`);
   const delta = Math.abs(b.y - a.y);
-  if (b.x - a.x < delta + mil(landingMm)) throw Error(`Insufficient horizontal space to route ${net}`);
+  if (!path && b.x - a.x < delta + mil(landingMm)) throw Error(`Insufficient horizontal space to route ${net}`);
   const transition = Math.min((a.x + b.x - delta) / 2, b.x - delta - mil(landingMm));
-  const vertices = [[a.x, a.y], [transition, a.y], [transition + delta, b.y], [b.x, b.y]];
+  const vertices = path ? [[a.x,a.y],...path.map(p=>p.map(mil)),[b.x,b.y]]
+    : [[a.x, a.y], [transition, a.y], [transition + delta, b.y], [b.x, b.y]];
   for (let i = 1; i < vertices.length; i++) {
     const [x1, y1] = vertices[i - 1], [x2, y2] = vertices[i];
     if (Math.hypot(x2 - x1, y2 - y1) < 0.01) continue;
     const track = await eda.pcb_PrimitiveLine.create(net, 1, x1, y1, x2, y2, 9, true);
     if (!track) throw Error(`Could not draw controlled path for ${net}`);
+  }
+}
+// Explicit top / bottom / top corridors, terminated at both pads. A locked
+// stub alone would let the router reconnect by crossing the Kelvin input.
+for (const [net,from,to,xMm,path,exit] of board.bridges ?? []) {
+  const a=padLocation[from], b=padLocation[to];
+  if (a?.net!==net || b?.net!==net || !path.length) throw Error("Bridge mapping "+net);
+  const start=[mil(xMm),a.y], bottom=[start,...path.map(pair=>pair.map(mil))];
+  const end=bottom[bottom.length-1];
+  for (const [x,y] of [start,end]) {
+    if (!await eda.pcb_PrimitiveVia.create(net,x,y,12,24)) throw Error("Bridge via "+net);
+  }
+  for (const [layer,points] of [[1,[[a.x,a.y],start]],[2,bottom],
+      [1,[end,...exit.map(pair=>pair.map(mil)),[b.x,b.y]]]]) {
+    for (let i=1;i<points.length;i++) {
+      const [x,y]=points[i-1], [u,v]=points[i];
+      if (Math.hypot(x-u,y-v)<.01) continue;
+      if (!await eda.pcb_PrimitiveLine.create(net,layer,x,y,u,v,9,true)) throw Error("Bridge track "+net);
+    }
   }
 }
 await eda.pcb_Document.save();
@@ -106,7 +126,7 @@ try {
       classes: [
         { name: "AnalogSignal", nets: board.priority_nets, width: 9, priority: 25,
           viaCost: 90, layerCost: { 2: 25 } },
-        { name: "Supply", nets: ["GND", "VDD_3V3"], width: 12, priority: 10 },
+        { name: "Supply", nets: ["GND", "VDD_3V3", "VIN5", "VREG"], width: 12, priority: 10 },
       ] } });
   for (let attempt = 0; attempt < 60; attempt++) {
     routing = await eda.pcb_Document.getAutoJobStatus(jobId);
@@ -128,6 +148,7 @@ if (routing?.state === "completed" && !routing.partial) {
   ]);
   const pour = await eda.pcb_PrimitivePour.create("GND", 2, copper, "solid", false, "GND bottom", 1, 8, false);
   if (!pour) throw Error("Could not add bottom ground pour");
+  if (board.zones && !await eda.pcb_PrimitivePour.create("GND", 1, copper, "solid", false, "GND top", 1, 10, false)) throw Error("Cannot create top GND pour");
   const filled = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
   groundPlane = Array.isArray(filled) && filled.length > 0;
 }
@@ -188,5 +209,6 @@ return {
   boardSizeMm: [board.width_mm, board.height_mm], outline: outline.getState_Polygon().getSource(),
   holeIds, components: components.length, netlistVerified: true, routing, drc,
   unrouted, passed, exported, preview, groundPlane, analogLengths, placementReadback, layoutIssues,
-  controlledRoutes, silkReadback,
+  controlledRoutes, silkReadback, padLocation,
 };
+

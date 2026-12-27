@@ -1,0 +1,19 @@
+{
+  "topology": "photo",
+  "photo_max_na": 3500,
+  "min_step_na": 5,
+  "dark_max_na": 120,
+  "junction_pf": 120,
+  "cable_pf": 60,
+  "responsivity_ppm_c": 1500,
+  "bandwidth_hz": 30,
+  "max_analog_loss_db": 0.3,
+  "min_adc_sps": 860,
+  "max_noise_na_rms": 0.5,
+  "max_raw_error_na": 350,
+  "ambient_max_c": 45,
+  "max_power_mw": 35,
+  "board_width_mm": 56,
+  "board_height_mm": 36,
+  "instrument_power_mw": 800
+}

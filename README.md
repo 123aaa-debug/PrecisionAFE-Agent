@@ -1,8 +1,58 @@
-# 窄域量产级板卡端到端自动设计 Agent
+# 精密传感器采集板设计 Agent
 
-面向隔离模拟器台架的精密传感器前端。当前支持五通道肌电主控和单通道心电前端，两者都输出可编辑的嘉立创专业版文件夹工程。**工程通过软件检查后仍处于试制审查阶段。禁止接人体或音频设备。**
+四种受维护的电路共用 `agent.py`。两种新板都含传感器接口、专用 ADC、STM32F030F4P6、SWD、输入反接阻断、3.3 V 稳压及半双工 RS-485。旧版五通道肌电主控和单通道心电前端保留原有用途。**仅限非人体台架。所有软件结果均需打样复核，禁止据此直接放行量产。**
 
-## 快速复现
+## PT100 和光电采集
+
+本次交付从 [对比页](out/Precision-Boards/index.html) 进入，点击板图查看编辑器重开截图。各板的 `eda` 目录包含一个可编辑的 `.eprj3`、板图、原理图、配置和库数据。请保留完整目录结构。旧工程、未通过项和迭代目录均留在原位置，交付目录只包含通过验收的四块板。
+
+| 规格文件 | J1 输入和目标 | 自动选型 | 板框 mm |
+|---|---|---|---|
+| pt100.json | 四线 PT100，−30～120 ℃，50 Hz 陷波 | MAX31865，402 Ω 比率参考 | 49 × 35 |
+| pt100-wide.json | −50～200 ℃，60 Hz，峰值电流上限 3.7 mA | 499 Ω，偏置占空比下降 | 51 × 36 |
+| photo.json | 外接 BPW34，0～1 µA，直流至 10 Hz | OPA320，1 MΩ 并联 2 nF，ADS1115 | 54 × 35 |
+| photo-wide.json | 0～3.5 µA，直流至 30 Hz | 330 kΩ 并联 1 nF | 56 × 36 |
+
+- 输入边界见 `pt100.BOUNDS` 和 `photo.checked_spec`。矩形板支持 PT100 宽 49～51 mm，光电宽 54～56 mm，高均为 35～36 mm。四个直径 3.2 mm 的安装孔距相邻两边各 4 mm，半径 3.6 mm 内禁放。改变参数后需重新跑全流程。未覆盖任意壳体、任意孔位、不同层叠和其他主控。
+- PT100 采用间歇偏置和四线比率转换。光电板测反偏光电二极管的电流，光源用低功率 LED。J1 温度板依次为 F+、S+、S−、F−，光电板为 K、A、屏蔽。光电流和照度需通过探头和光路标定换算。选型假设、额定值、温漂、噪声与误差分项见每块板的报告及官方数据手册链接。
+- J4 为 5 V ±5%、地、B、A，外部供电限流 180 mA。两端各接外部 120 Ω 终端，短线共地。电源与总线隔离由台架提供，板上没有电气隔离，未通过工业浪涌、EMC、环境或长期可靠性试验。信号输入仅限规定的无源探头。J5 的电压脚仅作调试参考。
+- 每个目录的 [固件说明](firmware/README.md) 包含烧录、协议和读数方法。地址 1，19200，8N1，功能 04。两板同地址，默认分开接入。温度采样调度 505.5 / 1011 ms，光电 ADC 单次转换设为 860 SPS，固件目标间隔 3.1 ms，约 323 次/s。实际转换率、有效数据率、时基、误差和噪声均待验证。不同 R1 的固件不能互换。
+- 固件使用授权 Arm Compiler 6.16 构建。设置 `ARMCLANG_BIN` 指向包含 armclang、armlink、fromelf 的目录，也可使用 PATH。完整环境需 Windows、Python 3.12、运行中的嘉立创专业版 4.1.128 半离线客户端和匹配的 `lceda-pro`。Unicorn 对链接镜像执行指令级仿真及模拟总线，用 pyserial 读实板。没有 Unicorn 时仿真字段为空。
+
+### 复现与模型集成
+
+```powershell
+python -m pip install -r requirements.txt -r requirements-instrument.txt
+python agent.py --tools
+python agent.py --spec examples/pt100.json --out out/estimate-01 --no-eda
+python agent.py --spec examples/pt100.json --out out/rt-01
+python agent.py --spec examples/photo.json --out out/pd-01
+python agent.py --spec examples/pt100-wide.json --out out/rt-02
+python agent.py --spec examples/photo-wide.json --out out/pd-02
+python -m unittest -v
+```
+
+每次使用空缺的新输出路径。默认通过嘉立创系统库检索精确料号，网络不稳定时可用下面的本地组件路径。此路径只读取匹配的既有工程，为新工程重建标识、器件位置、连接、分区、板框、钻孔、走线及铺铜。新文件直接写入交付目录，在编辑器中独立打开、校验、导出、关闭与复开。料号、方向或引脚网络变化时拒绝复用。仅使用自己信任的单板单页工程。请顺序执行，减少窗口和库请求超时。
+
+```powershell
+foreach ($case in 'pt100','pt100-wide','photo','photo-wide') {
+    $env:AFE_COMPONENT_CACHE = "out/Precision-Boards/$case"
+    try {
+        python agent.py --spec "examples/$case.json" --out "out/replay-01/$case"
+        if ($LASTEXITCODE -ne 0) { throw "检查输出 $case" }
+    } finally { Remove-Item Env:AFE_COMPONENT_CACHE }
+}
+```
+
+`--tools` 导出四种计算工具和独立批准工具。模型从 `examples/*-brief.txt` 提取有单位的数值，计算工具返回候选、ADC、热设计、孔位和检查摘要。失败后旧候选失效，缺参须补齐，不可自行放宽指标。JSON 复现可按字段集合唯一判型，建议保留 topology。模型只负责规格提取和选择，EDA 和验证由本地工具执行。请对照原需求审核 `design.json`。配置授权服务时可用下文自然语言入口并把 brief 换成 pt100 或 photo。此次通过了本机 HTTP 模拟服务的工具协议、失败恢复及失效候选拒绝，未运行真实 DeepSeek 或其他云模型。
+
+- `--no-eda` 只检查计算与布局计划。用 `examples/pt100-impossible.json` 或 `examples/photo-impossible.json` 替代正常规格会在创建工程前拒绝。工具从有限料库选择，拒绝仅适用于当前器件和拓扑。
+- `layout.py` 与 `compact.py` 验证二维主链、装配外接框、安装圈、阻容阵列、去耦、反馈及线长。PT100 的 SPI 与 RX 走指定跨层路径，DIR 锁定顶层。光电高阻反馈在顶层闭合，检查跨层走线投影。外接框来源和取整值见 `envelopes.py`，不包括插头线束弯曲半径。走线投影不等价于电磁仿真。
+- `process_audit.py` 用实际 Gerber、DRL、钢网、飞针和原生网络核对工艺。XH 钻孔与铜盘中心导出差约 0.00007 mm，按类型与 0.0002 mm 内最近中心匹配，单侧环宽减去全部偏心。设计按双层 FR-4、1.6 mm、外铜 1 oz 筛查，下单参数和 DFM 需厂商确认。严格格式检查仅按精确诊断补缺失的偏好和显示字段，原始检查及变更保留。
+- `release.json` 的 verified 表示设计和软件交付通过，实测字段留空，production_released 保持 false。先复制 `bench.csv` 再填写真实记录，保留原文件用于摘要核对。供电、稳态温升、标准电阻、暗噪声、过冲、误差、故障和总线串扰需按表验收。建议先测 PT100 误差和宽量程光电板的稳压器温升。
+- `sensor_review.py` 接受新输出文件夹、包含两个 D3 目录的旧验证根目录及四个新案例路径，顺序同上表。它重新核对交付摘要、当前计算、原生检查记录和制造导出，再生成同尺度对比页。历史 D3 原始报告未改动。
+
+## 肌电与心电样例复现
 
 本机验证环境为 Windows、Python 3.12.4、嘉立创 EDA 专业版 4.1.128 半离线模式。要求 `lceda-pro` 可用，系统器件库能检索到指定料号。完整工程包括 `eda` 内的工程入口、原理图、PCB 和配置，需整目录保留。每次指定一个新的输出路径。
 

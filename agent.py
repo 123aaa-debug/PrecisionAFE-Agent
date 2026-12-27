@@ -18,6 +18,34 @@ from afe import cli, generate
 from ecg import FIELDS, design_ecg
 from emg import FIELDS as EMG_FIELDS, design_emg
 from verification import positions, drill_table, reopen
+from photo import FIELDS as PHOTO_FIELDS, design_photo
+from pt100 import FIELDS as PT100_FIELDS, design_pt100
+
+
+# JSON reproduction and model calls share the same calculators and field definitions.
+TOPOLOGIES = {
+    "ecg": (FIELDS, design_ecg, "ECG simulator voltage input, INA333 conditioning and ADS1115."),
+    "emg5": (EMG_FIELDS, design_emg, "Five TRS inputs, ADS1298 and F405, battery-only simulator bench."),
+    "pt100": (PT100_FIELDS, design_pt100, "Four-wire passive Pt100 resistance, ratiometric MAX31865. Laboratory only."),
+    "photo": (PHOTO_FIELDS, design_photo, "Visible LED and external photodiode current. OPA320 transimpedance with ADS1115."),
+}
+
+
+def structured(spec):
+    if not isinstance(spec,dict):
+        raise ValueError("规格必须是 JSON 对象")
+    kind = spec.get("topology")
+    if "topology" not in spec:
+        matches = [key for key,(fields,_,_) in TOPOLOGIES.items() if set(spec)-{"name"}==fields.keys()]
+        if len(matches)!=1:
+            raise ValueError("无法唯一判定板型，请核对字段并指定 topology")
+        kind = matches[0]
+    if not isinstance(kind,str) or kind not in TOPOLOGIES:
+        raise ValueError("未知板型，可用 " + ", ".join(TOPOLOGIES))
+    _, calculate, _ = TOPOLOGIES[kind]
+    normalized = {k:v for k,v in spec.items() if not (kind=="ecg" and k=="topology")}
+    return calculate(normalized), [{"mode":"reproduction","tool":"calculate_"+kind}]
+
 
 
 def tool(name, description, properties=None):
@@ -30,13 +58,9 @@ def tool(name, description, properties=None):
 
 
 TOOLS = [
-    tool("calculate_emg5", "Five TRS inputs, ADS1298 and F405, battery-only simulator bench.",
-         {key: {"type": "number", "description": description} for key, description in EMG_FIELDS.items()}),
-    tool("calculate_ecg", "Compute a candidate ECG simulator front-end from explicit specifications.",
-         {key: {"type": "number", "description": description}
-          for key, description in FIELDS.items()}),
-    tool("approve_candidate", "Select the most recent valid design for local generation."),
-]
+    tool("calculate_"+kind, description, {k:{"type":"number","description":desc} for k,desc in fields.items()})
+    for kind,(fields,_,description) in TOPOLOGIES.items()
+] + [tool("approve_candidate", "Select the most recent valid design for local generation.")]
 
 
 def model_client(model, base_url, key):
@@ -71,11 +95,14 @@ def model_client(model, base_url, key):
 def run_agent(brief, request):
     messages = [
         {"role": "system", "content": (
-            "Design one precision sensor simulator board using tools. "
+            "Design one precision sensor bench board. For four-wire PT100 resistance use calculate_pt100. "
+            "For photodiode current use calculate_photo. No clinical use, lasers or human connection. "
+            "Both have a local STM32, 5 V regulated input and non-isolated RS-485 Modbus RTU. "
+            "Distinguish sensor front-end max_power_mw from whole instrument_power_mw. "
             "Use calculate_emg5 only for five-channel EMG, and calculate_ecg for ECG. "
             "The EMG5 board uses 0805 R/C and LEDs, five fixed TRS connectors, width 60 to 100 mm "
             "and height 80 to 100 mm. Custom mounting coordinates are unsupported. "
-            "Only accept bench simulator or isolated waveform-replay requirements. "
+            "Accept only bench sensors, simulators or isolated waveform replay. "
             "Supply all explicit inputs. Convert units faithfully. "
             "Do not invent missing bounds or silently relax user requirements. "
             "If information is missing or the requirements are infeasible, report why. "
@@ -102,26 +129,30 @@ def run_agent(brief, request):
             outcome = {}
             try:
                 arguments = json.loads(function["arguments"])
-                if name == "calculate_emg5":
+                if name.startswith("calculate_"):
                     candidate = None
-                    if not isinstance(arguments, dict) or arguments.keys() != EMG_FIELDS.keys():
-                        raise ValueError("肌电规格缺失或包含未知字段")
-                    candidate = design_emg(arguments)
-                    outcome = {k:candidate[k] for k in ("analog", "adc", "thermal", "scope")}
-                    outcome["board"] = {k:candidate["board"][k] for k in ("width_mm","height_mm","passive_package","mounting_holes_mm")}
-                elif name == "calculate_ecg":
-                    candidate = None
-                    if not isinstance(arguments, dict) or arguments.keys() != FIELDS.keys():
-                        raise ValueError("心电规格字段不完整或包含未知字段")
-                    candidate = design_ecg(arguments)
-                    outcome = {key: candidate[key] for key in ("analog", "adc", "scope")}
+                    kind = name.removeprefix("calculate_")
+                    if kind not in TOPOLOGIES:
+                        raise ValueError("未知的计算工具")
+                    fields, calculate, _ = TOPOLOGIES[kind]
+                    if not isinstance(arguments,dict) or arguments.keys()!=fields.keys():
+                        keys = set(arguments) if isinstance(arguments,dict) else set()
+                        raise ValueError(f"缺少 {sorted(fields.keys()-keys)}，未知 {sorted(keys-fields.keys())}")
+                    candidate = calculate(arguments)
+                    outcome = {k:candidate[k] for k in ("analog","adc","thermal","scope","controller") if k in candidate}
+                    if "gates" in candidate:
+                        outcome["checks"] = {"passed":len(candidate["gates"]),
+                            "alternatives":len(candidate["candidates"])}
+                    board=candidate["board"]
+                    outcome["board"] = {k:board[k] for k in ("width_mm","height_mm","passive_package","mounting_holes_mm") if k in board}
                 elif name == "approve_candidate" and arguments == {} and candidate and len(calls) == 1:
                     trace.append({"tool": name, "approved": True})
                     return candidate, trace
                 else:
+                    candidate = None
                     outcome = {"error": "需要先计算可行方案，再单独调用 approve_candidate"}
             except (ValueError, TypeError) as exc:
-                if name in ("calculate_ecg","calculate_emg5"):
+                if name.startswith("calculate_"):
                     candidate = None
                 outcome = {"error": str(exc)}
             trace.append({"tool": name, "result": outcome})
@@ -165,7 +196,22 @@ def audit_manufacturing(output, board):
             or any(math.dist(actual, target) > 0.01 for actual, target in zip(holes, target_holes))):
         raise ValueError("导出的非金属化安装孔与孔位或孔径输入不一致")
     references = positions(output, board["placement_mm"])
-    if min(plated) < .299 or not any(abs(k-1.1)<.01 and len(v)==7 for k,v in plated.items()):
+    if min(plated) < .299:
+        raise ValueError("金属化钻孔过小")
+    if board.get("connector_drills"):
+        actual = [(x,y,d) for d,pts in plated.items() if d>.5 for x,y in pts]
+        for ref,(dia,n,pitch) in board["connector_drills"].items():
+            x,y,angle = board["placement_mm"][ref]
+            for i in range(n):
+                delta = pitch*(i-(n-1)/2)
+                center = (x+delta,y,dia) if angle==0 else (x,y+delta,dia)
+                match = next((p for p in actual if math.dist(center,p)<.015),None)
+                if match is None:
+                    raise ValueError(f"{ref}.{i+1} 插件孔位或直径错误")
+                actual.remove(match)
+        if actual:
+            raise ValueError("导出文件有意外插件孔")
+    elif not any(abs(k-1.1)<.01 and len(v)==7 for k,v in plated.items()):
         raise ValueError("金属化孔径或接口孔数不符")
     return {"passed": True, "outline_size_mm": size, "npth_diameter_mm": tools[0],
             "npth_centers_mm": holes, "placement_references": len(references),
@@ -177,6 +223,10 @@ def deliver(plan, output, trace, without_eda):
     plan_path = output / "design.json"
     dump(plan_path, plan)
     dump(output / "agent-trace.json", trace)
+    if plan["input"] in ("photo","pt100"):
+        from sensor_build import build
+        dump(output / "adc-config.json", {"adc":plan["adc"]})
+        return build(plan, output, without_eda, audit_manufacturing)
     dump(output / "adc-config.json", {"adc": plan["adc"], "gain": plan["analog"]["gain_total"]})
     if plan["input"] == "emg5":
         from emg_build import build
@@ -226,14 +276,20 @@ def deliver(plan, output, trace, without_eda):
             production_links = '<a href="pcb-check.json">PCB 检查</a>'
             audited = False
             if pcb["passed"]:
-                persisted = reopen(project, report["actual"], dimensions["placement_mm"])
+                from sensor_build import _prepare_pcb
+                pcb_path, = (output / "eda").glob("pcb/*.epcb2")
+                _prepare_pcb(output,pcb_path)
+                initial = json.loads((output/"pcb-format-check.json").read_text("utf8"))
+                persisted = reopen(project, report["actual"], dimensions["placement_mm"],
+                                   parts={r:c for r,c,*_ in plan["parts"]},
+                                   floating=plan.get("floating",["U1.2","U1.6","U1.7"]),
+                                   preview=(output/"pcb-reopen.png").resolve().as_posix())
                 dump(output / "reopen-check.json", persisted)
                 if not persisted["passed"]:
                     raise RuntimeError("工程移出后复检失败，请查看 reopen-check.json")
-                pcb_path = next((output / "eda").glob("pcb/*.epcb2"))
                 strict = cli("format", "validate", "--file", str(pcb_path.resolve()))
                 relaxed = cli("format", "validate", "--file", str(pcb_path.resolve()), "--lenient")
-                dump(output / "pcb-format-check.json", {"strict": strict, "lenient": relaxed})
+                dump(output / "pcb-format-check.json", {**initial, "strict": strict, "lenient": relaxed})
                 production_links += '<a href="pcb-format-check.json">PCB 文件格式检查</a>'
                 if not strict["ok"]:
                     pcb_status += "。CLI 严格文件格式检查有提示，详见报告"
@@ -243,7 +299,7 @@ def deliver(plan, output, trace, without_eda):
                     audit = {"passed": False, "error": str(exc)}
                 dump(output / "manufacturing-check.json", audit)
                 audited = audit["passed"]
-                export_ready = audited
+                export_ready = audited and strict["ok"]
                 production_links += '<a href="manufacturing-check.json">制造文件核对</a>'
                 pcb_status += "。板框、安装孔及坐标位号已核对" if audited else "。制造文件核对待处理"
             if pcb.get("error"):
@@ -306,11 +362,17 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--brief", type=Path, help="natural-language requirements; calls the model")
     mode.add_argument("--spec", type=Path, help="reproduce a structured case without a model")
-    parser.add_argument("--out", type=Path, required=True)
+    mode.add_argument("--tools", action="store_true", help="print the supported tool definitions as JSON")
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--model", default=os.getenv("AFE_MODEL"))
     parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"))
     parser.add_argument("--no-eda", action="store_true")
     args = parser.parse_args()
+    if args.tools:
+        print(json.dumps(TOOLS, indent=2))
+        return
+    if args.out is None:
+        parser.error("生成需要 --out")
     try:
         if args.out.exists():
             raise ValueError("请指定新的输出目录")
@@ -322,9 +384,7 @@ def main():
             plan, trace = run_agent(args.brief.read_text(encoding="utf-8-sig"), request)
         else:
             spec = json.loads(args.spec.read_text(encoding="utf-8-sig"))
-            emg = isinstance(spec, dict) and spec.get("topology") == "emg5"
-            plan = (design_emg if emg else design_ecg)(spec)
-            trace = [{"mode": "reproduction", "tool": "calculate_emg5" if emg else "calculate_ecg"}]
+            plan, trace = structured(spec)
         ready = deliver(plan, args.out, trace, args.no_eda)
         print(args.out.resolve() / "report.html")
         if not ready:
@@ -335,3 +395,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

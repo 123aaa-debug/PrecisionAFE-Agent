@@ -28,8 +28,8 @@ def validate_layout(plan):
     if not sch["links"]:
         raise ValueError("主信号链必须定义实际导线")
     link_pins = set()
-    for net, *terminals in sch["links"]:
-        for terminal in terminals:
+    for net, a, b, *_ in sch["links"]:
+        for terminal in (a,b):
             ref, pin = terminal.split(".")
             if terminal in link_pins or parts[ref][2].get(pin) != net:
                 raise ValueError(f"原理图信号链连接有误：{terminal} / {net}")
@@ -71,6 +71,10 @@ def validate_layout(plan):
     flows = board.get("channel_flows", [board["signal_flow"]])
     if not flows or flows[0] != board["signal_flow"]:
         raise ValueError("主信号链缺失")
+    if "path_segments" in board:
+        from compact import validate_floorplan
+        validate_floorplan(board)
+        flows = []
     for flow in flows:
         if len(flow) < 2 or any(placement[a][axis] >= placement[b][axis] for a, b in zip(flow, flow[1:])):
             raise ValueError("PCB 主信号链必须沿采集方向连续向前")
@@ -80,6 +84,15 @@ def validate_layout(plan):
     for a, b, threshold in board["short_connections_mm"]:
         if dist(placement[a][:2], placement[b][:2]) > threshold:
             raise ValueError(f"PCB 相邻器件摆放约束未满足：{a} → {b}")
+    for net, a, b, start, points, exit_points in board.get("bridges", []):
+        for terminal in (a,b):
+            ref,pin = terminal.split(".")
+            if parts[ref][2].get(pin)!=net:
+                raise ValueError("跨层路径与网表不一致 "+terminal)
+        if (not points or not 1<start<board["width_mm"]-1 or
+                any(not (1<x<board["width_mm"]-1 and 1<y<board["height_mm"]-1)
+                    for x,y in points+exit_points)):
+            raise ValueError("跨层路径越界 "+net)
     priority = set(board["priority_nets"])
     if not priority or board["max_route_mm"].keys() != priority or any(
             limit <= 0 for limit in board["max_route_mm"].values()):

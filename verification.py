@@ -14,10 +14,10 @@ def invoke(session, script, **args):
                "--args", json.dumps(args, separators=(",", ":")), "--timeout", "150000", timeout=165)
 
 
-def reopen(project, expected, placement):
+def reopen(project, expected, placement, **extra):
     session = cli("open", "--path", str(project.resolve()), "--headless", "true")["sessionId"]
     try:
-        return invoke(session, "reopen.js", expected=expected, placement=placement)
+        return invoke(session, "reopen.js", expected=expected, placement=placement, **extra)
     finally:
         cli("session", "close", "--session", session, "--destroy")
 

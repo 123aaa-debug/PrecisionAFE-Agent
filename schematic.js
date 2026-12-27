@@ -1,13 +1,22 @@
 // Async function body executed by the official lceda-pro invoke command.
-const { plan, project, previewPath } = __CLI__.args;
-const id = await eda.dmt_Project.createProject(project, project, undefined,
-  undefined, "Bench analog input for ADS1115", undefined, "eprj3");
+const { plan, project, previewPath, cached } = __CLI__.args;
+let local;
+if (cached) {
+  await eda.dmt_Project.waitForReady();
+  for (let i=0;i<80 && !local?.uuid;i++) {
+    local=await eda.dmt_Project.getCurrentProjectInfo();
+    if (!local?.uuid) await new Promise(resolve=>eda.sys_Timer.setTimeoutTimer("cache-"+i,400,resolve));
+  }
+  if (!local?.uuid) throw Error("Local source project unavailable");
+}
+const id = cached ? local.uuid : await eda.dmt_Project.createProject(project, project, undefined,
+  undefined, "Bench analog input / " + plan.input, undefined, "eprj3");
 if (!id) throw Error("Cannot create local EPRJ3 project");
 let info;
 for (let attempt = 0; attempt < 8; attempt++) {
   // Creation and registration with the project tree complete asynchronously.
   await new Promise(resolve => eda.sys_Timer.setTimeoutTimer(`afe-${id}-${attempt}`, 500, resolve));
-  if (!(await eda.dmt_Project.openProject(id))) continue;
+  if (!cached && !(await eda.dmt_Project.openProject(id))) continue;
   await eda.dmt_Project.waitForReady();
   info = await eda.dmt_Project.getCurrentProjectInfo();
   if (info?.uuid === id) break;
@@ -55,19 +64,23 @@ const layout = plan.schematic_layout;
 const directPins = new Set(layout?.links.flatMap(([, a, b]) => [a, b]));
 const pinLocation = new Map();
 for (const [ref, lcsc, x, y, nets, rotation = 0] of parts) {
-  if (!library.has(lcsc)) {
+  if (!cached && !library.has(lcsc)) {
     const hits = await eda.lib_Device.search(lcsc);
     const match = hits.find(item => item.supplierId === lcsc);
     if (!match) throw Error(`System library has no exact match for ${lcsc}`);
     library.set(lcsc, match);
   }
-  const { libraryUuid, name } = library.get(lcsc);
+  const { libraryUuid, name } = library.get(lcsc) ?? {};
   const passive = /^[RC]\d+$/.test(ref);
-  const placed = checked(await eda.sch_SourcePrimitiveComponent.add({
+  const placed = cached ? {designator:ref, primitiveId:cached[ref]} : checked(await eda.sch_SourcePrimitiveComponent.add({
     ...context, libraryUuid, name, x, y, designator: ref, rotation, mirror: false,
     properties: passive ? { Name: "={Value}" } : undefined,
   }), `Cannot place ${ref} (${lcsc})`);
   if (placed.designator !== ref) throw Error(`Unexpected reference for ${ref}: ${placed.designator}`);
+  if (plan.input === "photo" && lcsc === "C92494") checked(await eda.sch_SourcePrimitiveComponent.updateAttribute({
+    ...context, primitiveId: placed.primitiveId, key: "Name", valueVisible: true,
+    x: x - 86, y: y - 39, rotation: 0,
+  }), "Cannot align amplifier caption");
   if (passive) checked(await eda.sch_SourcePrimitiveComponent.updateAttribute({
     ...context, primitiveId: placed.primitiveId, key: "Name",
     valueVisible: true, x: x - 10, y: y - 14, rotation: 0,
@@ -85,25 +98,26 @@ for (const [ref, lcsc, x, y, nets, rotation = 0] of parts) {
     const step = layout ? 30 : 20;
     const d = { right: [step, 0], top: [0, step], left: [-step, 0], bottom: [0, -step] }[pin.side];
     if (!d) throw Error(`Missing orthogonal pin ${ref}.${pinNumber}`);
-    const endX = pin.x + d[0], endY = pin.y + d[1];
+    const turn = plan.input === "photo" && (pin.side === "top" || pin.side === "bottom");
+    const endX = turn ? pin.x+40 : pin.x + d[0], endY = pin.y + (turn ? Math.sign(d[1])*10 : d[1]);
     checked(await eda.sch_SourcePrimitiveWire.add({
-      ...context, line: [pin.x, pin.y, endX, endY], net,
+      ...context, line: turn ? [pin.x,pin.y,pin.x,endY,endX,endY] : [pin.x, pin.y, endX, endY], net,
     }), `Cannot connect ${terminal} to ${net}`);
     checked(await eda.sch_SourcePrimitiveAttribute.addNetLabel({
       ...context, net, x: endX, y: endY,
-      rotation: { right: 0, top: 90, left: 180, bottom: 270 }[pin.side],
+      rotation: turn ? 0 : { right: 0, top: 90, left: 180, bottom: 270 }[pin.side],
     }), `Cannot label ${terminal} as ${net}`);
   }
 }
 
-for (const [net, a, b] of layout?.links ?? []) {
+for (const [net, a, b, waypoints] of layout?.links ?? []) {
   const start = pinLocation.get(a);
   const end = pinLocation.get(b);
-  if (start.side !== "right" || end.side !== "left" || end.x - start.x < 15) {
+  if (!waypoints && (start.side !== "right" || end.side !== "left" || end.x - start.x < 15)) {
     throw Error(`Direct schematic link is not left-to-right: ${a} → ${b}`);
   }
   const jog = Math.round((start.x + end.x) / 10) * 5;
-  const line = start.y === end.y
+  const line = waypoints ? [start.x,start.y,...waypoints.flat(),end.x,end.y] : start.y === end.y
     ? [start.x, start.y, end.x, end.y]
     : [start.x, start.y, jog, start.y, jog, end.y, end.x, end.y];
   checked(await eda.sch_SourcePrimitiveWire.add({ ...context, line, net }), `Cannot draw ${net}`);
@@ -152,8 +166,9 @@ for (const net of new Set([...Object.keys(expected), ...Object.keys(actual)])) {
 }
 const checks = await eda.sch_Drc.check(true, false, true);
 // This single-channel design leaves ALERT/RDY, AIN2 and AIN3 unused.
+const allowed = plan.floating ?? ["U1.2","U1.6","U1.7"];
 const unexpectedChecks = checks.filter(check => check.rule !== "CHECKFLOATPIN"
-  || !check.primitives.every(p => p.designator === "U1" && ["2", "6", "7"].includes(p.name)));
+  || !check.primitives.every(p => allowed.includes(p.designator+"."+p.name)));
 if (previewPath && !unexpectedChecks.length) {
   const png = await eda.sch_ManufactureData.getPngFile("schematic", { width: 1600 });
   if (!png || !(await eda.sys_FileSystem.saveFileToFileSystem(previewPath, png))) {
@@ -163,3 +178,4 @@ if (previewPath && !unexpectedChecks.length) {
 return { project, page: page.name, projectRoots: await eda.sys_FileSystem.getProjectsPaths(),
   expected, actual, netlistVerified: true, netlist, checks, unexpectedChecks,
   modules: layout?.modules.map(([label]) => label) ?? [], wiredLinks: layout?.links ?? [] };
+

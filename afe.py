@@ -1,6 +1,7 @@
 """Design a bench ADC input and optionally generate its LCEDA Pro schematic."""
 
 import argparse
+import os
 import json
 import math
 from pathlib import Path
@@ -111,11 +112,20 @@ def generate(plan, output):
     doctor = cli("doctor")
     if doctor.get("connected") and not doctor.get("versionMatch"):
         raise RuntimeError("请启动匹配版本的嘉立创 EDA 专业版桌面客户端")
-    session = cli("open", "--headless", "true")["sessionId"]
     project = f"AFE-{plan['name']}-{uuid4().hex[:12]}"
-    parameters = {"plan": plan, "project": project}
-    if plan.get("input") == "ecg-simulator":
+    # Keep verbose model diagnostics and reports off the Windows command line.
+    parameters = {"plan": {k:plan[k] for k in ("input","parts","schematic_layout","filter","floating") if k in plan},
+                  "project": project}
+    if plan.get("board"):
         parameters["previewPath"] = (output / "schematic.png").resolve().as_posix()
+    cache = os.getenv("AFE_COMPONENT_CACHE")
+    options = []
+    if cache and plan.get("board"):
+        from native_cache import prepare
+        entry,ids = prepare(cache,plan,output,project)
+        parameters["cached"] = ids
+        options = ["--path",str(entry.resolve())]
+    session = cli("open", *options, "--headless", "true")["sessionId"]
     pcb = None
     result = None
     source = None
@@ -129,18 +139,18 @@ def generate(plan, output):
         candidate = project_root / project
         if candidate.exists() or candidate.is_symlink():
             raise RuntimeError("临时工程路径已存在")
-        source = candidate
+        source = None if options else candidate
         result = cli("invoke", "--session", session, "--code-file",
                      str(Path(__file__).with_name("schematic.js").resolve()),
                      "--args", json.dumps(parameters),
-                     "--timeout", "100000")
+                     "--timeout", "480000",timeout=500)
         if plan.get("board") and not result["unexpectedChecks"]:
             try:
                 pcb = cli("invoke", "--session", session, "--code-file",
                           str(Path(__file__).with_name("pcb.js").resolve()),
                           "--args", json.dumps({"board": plan["board"], "expected": result["actual"],
                                                 "out": output.resolve().as_posix()}),
-                          "--timeout", "105000")
+                          "--timeout", "150000",timeout=165)
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 pcb = {"passed": False, "error": str(exc)}
     finally:
@@ -190,3 +200,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

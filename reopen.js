@@ -8,6 +8,27 @@ for(let i=0;i<120 && !node;i++){
   if(!node)await new Promise(resolve=>eda.sys_Timer.setTimeoutTimer("reopen-"+i,400,resolve));
 }
 if(!node)throw Error("Cannot reopen project");
+const {parts,floating,preview}=__CLI__.args;
+let schematic;
+if(parts){
+  const schTab=await eda.dmt_EditorControl.openDocument(node.schematic.page[0].uuid);
+  if(!schTab||!await eda.dmt_EditorControl.waitForDocumentReady(schTab)||
+     !await eda.dmt_EditorControl.activateDocument(schTab))throw Error("Cannot reopen schematic");
+  const schNets={}, ids={...parts}, mismatches=[];
+  for(const {props,pinInfoMap} of Object.values(JSON.parse(await eda.sch_Netlist.getNetlist("JLCEDA")).components)){
+    const ref=props.Designator;
+    if(ids[ref]!==props["Supplier Part"])mismatches.push(ref);
+    delete ids[ref];
+    for(const [pin,{net}] of Object.entries(pinInfoMap))if(net)(schNets[net]??=[]).push(ref+"."+pin);
+  }
+  const diff=[...new Set([...Object.keys(expected),...Object.keys(schNets)])].filter(n=>
+    expected[n]?.sort().join()!==schNets[n]?.sort().join());
+  const checks=await eda.sch_Drc.check(true,false,true);
+  const unexpected=checks.filter(c=>c.rule!=="CHECKFLOATPIN"||
+      !c.primitives.every(p=>floating.includes(p.designator+"."+p.name)));
+  schematic={nets:diff,missing:Object.keys(ids),mismatches,checks,unexpected,
+    passed:!(diff.length||Object.keys(ids).length||mismatches.length||unexpected.length)};
+}
 const tab=await eda.dmt_EditorControl.openDocument(node.pcb.uuid);
 if(!tab||!await eda.dmt_EditorControl.waitForDocumentReady(tab)||
   !await eda.dmt_EditorControl.activateDocument(tab))throw Error("Cannot reopen PCB");
@@ -25,5 +46,10 @@ for(const {props,pinInfoMap} of Object.values(JSON.parse(await eda.pcb_Net.getNe
 }
 const nets=[...new Set([...Object.keys(expected),...Object.keys(actual)])].filter(n=>
   expected[n]?.sort().join()!==actual[n]?.sort().join());
-return {passed:Array.isArray(drc)&&!drc.length&&unrouted===0&&!changes.length&&!nets.length&&
+if(preview){
+  await eda.pcb_Document.zoomToBoardOutline();
+  const png=await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tab);
+  if(!png?.size||!await eda.sys_FileSystem.saveFileToFileSystem(preview,png))throw Error("Reopen preview failed");
+}
+return {schematic,passed:(!parts||schematic.passed)&&Array.isArray(drc)&&!drc.length&&unrouted===0&&!changes.length&&!nets.length&&
   components.length===Object.keys(placement).length,drc,unrouted,changes,nets,components:components.length};
