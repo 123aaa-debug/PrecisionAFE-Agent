@@ -80,7 +80,10 @@ def inputs(board,pads):
     # Return along left perimeter. No vias or digital nets in the input field.
     x,y=pads["R26.2"][0]
     a,b=rail[0]
-    line("RLD_BUS",(x,y),(x,y-34),(61,y-34-(x-61)),(61,b+50),(111,b),(a,b))
+    guard=round(board["outline_mil"][0]+62.102,3)
+    # The left mounting column moves with width. Complete the diagonal before the hole row.
+    line("RLD_BUS",(x,y),(x,y-34),(61,y-34-(x-61)),(guard,y-34-(x-61)),
+         (guard,b+50),(guard+50,b),(a,b))
     return traces
 
 @njit(cache=True)

@@ -22,6 +22,8 @@ python agent.py --brief examples/emg5-brief.txt --base-url https://api.deepseek.
 
 模型负责提取规格、解释失败并选择候选。Python 工具执行约束计算、布局检查与走线求解，官方 CLI 脚本执行原理图编辑、PCB 导入、放置、布线、铺铜、检查、导出和复开。自然语言解析仍需核对 `design.json` 中的规格。测试覆盖模拟工具调用和失败后重新选择，未用真实密钥验证模型服务。
 
+将同一输出根目录下的多个已验收工程汇总成离线网页，可用 `python review_cases.py out/index.html my-emg my-offset`。参数中的目录相对网页所在位置。
+
 ## 五路直连 Rev C
 
 | 示例 | 矩形板框 | 最大绝对偏置 | 450 Hz 损失上限 | 自动选择 |

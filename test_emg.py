@@ -89,6 +89,23 @@ class EMGTest(unittest.TestCase):
         self.assertFalse(any(n not in primary | {"RLD_BUS"} and min(y,v)<-2000
                              for n,z,x,y,u,v,w in r["traces"]))
 
+    def test_perimeter_and_mount_clearance(self):
+        from emg_router import geometry,inputs
+        import math
+        closest=1000
+        for width in (60,61,62,63,64,65,66,70,75,80,90,100):
+            for height in (80,85,90,95,100):
+                b=design_emg(dict(SPEC,board_width_mm=width,board_height_mm=height))["board"]
+                pads,_=geometry(b,{})
+                for net,z,a,c,u,v,w in inputs(b,pads):
+                    for x,y in b["mounting_holes_mm"]:
+                        dx,dy=u-a,v-c
+                        px,py=x/.0254-a,y/.0254-c
+                        t=max(0,min(1,(px*dx+py*dy)/(dx*dx+dy*dy)))
+                        margin=math.hypot(px-dx*t,py-dy*t)-w/2-1.6/.0254
+                        closest=min(closest,margin)
+        self.assertGreater(closest,25)
+
     def test_alternate_and_simulation(self):
         from emg_review import simulate
         plan=design_emg(dict(SPEC,board_width_mm=64,board_height_mm=85,offset_mv=200,max_loss_db=.139))
