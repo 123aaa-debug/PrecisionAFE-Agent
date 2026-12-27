@@ -1,147 +1,192 @@
-"""Precision sensor front end: requirements, analytical design, SPICE and bench checks."""
-import argparse, csv, json, math, os, sys
+"""Design a bench ADC input and optionally generate its LCEDA Pro schematic."""
+
+import argparse
+import json
+import math
 from pathlib import Path
-from urllib.request import Request, urlopen
+import re
+import shutil
+import subprocess
+import sys
+from uuid import uuid4
 
-FIELDS = dict(input_peak_mv="差分输入单边峰值mV", input_dc_max_mv="差分直流偏置上限mV",
-             gain="参考频率增益V/V", ref_hz="参考频率Hz", hp_hz="高通单极点Hz",
-             lp_hz="低通单极点Hz", adc_min_v="允许ADC最低电压V",
-             adc_max_v="允许ADC最高电压V", bias_v="输出偏置V",
-             pre_swing_v="首级保证线性单边摆幅V", tolerance_pct="增益容差%",
-             noise_budget_uvrms="输入等效噪声预算µVrms，可缺省")
-def numeric(k, v):
-    if isinstance(v,bool) or not isinstance(v,(float,int)) or not math.isfinite(v):
-        raise ValueError(f"{k}: 需要有限数值")
-    return float(v)
-def response(f, lo, hi):
-    return 1/(math.hypot(1,lo/f)*math.hypot(1,f/hi))
-def design(raw):
-    if not isinstance(raw,dict) or raw.keys()-FIELDS.keys():
-        raise ValueError("规格须为对象且只使用受支持的字段")
-    missing=[FIELDS[k] for k in FIELDS if k!="noise_budget_uvrms" and raw.get(k) is None]
-    if missing:
-        return dict(status="needs_input",questions=missing)
-    s={k:numeric(k,v) for k,v in raw.items() if v is not None}
-    x,dc=s["input_peak_mv"]/1000,s["input_dc_max_mv"]/1000
-    lo,f,hi=(s[k] for k in ("hp_hz","ref_hz","lp_hz"))
-    amin,mid,amax=(s[k] for k in ("adc_min_v","bias_v","adc_max_v"))
-    g,tol,pre=s["gain"],s["tolerance_pct"]/100,s["pre_swing_v"]
-    if not (x>0 and dc>=0 and 0<lo<f<hi and amin<mid<amax and
-            g>0 and 0<tol<1 and pre>0 and s.get("noise_budget_uvrms",1)>0):
-        raise ValueError("频率、电压窗口、幅度、摆幅、容差或噪声规格异常")
-    room=min(mid-amin,amax-mid)
-    result=dict(spec=s, scope="理想分块模型，不是实际电路或仿真通过证明",
-                adc_single_sided_headroom_v=room, maximum_ref_gain_without_margin=room/x)
-    if x*g*(1-tol)>room:
-        return dict(result,status="infeasible",why="最低允许增益在参考频率下也超出ADC可用窗口",
-                    nominal_required_vpp=2*x*g,available_vpp=2*room)
-    gain=g/response(f,lo,hi)
-    pk=math.sqrt(lo*hi)
-    pg=gain*response(pk,lo,hi)
-    peak=x*pg*(1+tol)
-    if peak>.95*room:
-        return dict(result,status="redesign_required",why="带内峰值未留足增益容差和5% ADC余量")
-    split=[p for p in (1,2,5,10,20,50,100) if 1<=gain/p<=100 and (x+dc)*p*(1+tol)<=.8*pre]
-    if not split:
-        return dict(result,status="unsupported",why="首级摆幅及后级增益档无可用组合")
-    p=max(split)
-    return dict(result,status="concept_ready",topology="差分前级→隔直高通→后级增益→低通→偏置ADC",
-                pre_gain=p,post_gain=gain/p,peak_hz=pk,peak_gain=pg,
-                pre_worst_peak_v=(x+dc)*p*(1+tol),adc_worst_low_v=mid-peak,adc_worst_high_v=mid+peak,
-                unverified=["器件/输入共模范围","真实噪声与容差","ADC动态负载与抗混叠","嘉立创工程与实物"])
-def deck(r):
-    s=r["spec"]
-    return f"""Precision AFE ideal blocks, not a physical circuit
-Vin in 0 AC 1
-E1 a 0 in 0 {r['pre_gain']:.12g}
-C1 a h {1/(2*math.pi*10000*s['hp_hz']):.12g}
-R1 h 0 10000
-E2 b 0 h 0 {r['post_gain']:.12g}
-R2 b l 10000
-C2 l 0 {1/(2*math.pi*10000*s['lp_hz']):.12g}
-E3 out bias l 0 1
-Vbias bias 0 DC {s['bias_v']:.12g}
-.ac dec 160 {s['hp_hz']/10:.12g} {s['lp_hz']*10:.12g}
-.print ac vm(out)
-.end
-"""
-def extract(prompt, url, model, key):
-    if not url.startswith(("https://","http://localhost:","http://127.0.0.1:")):
-        raise ValueError("模型地址须为 HTTPS 或本地开发地址")
-    system=("你是精密传感器前端 Agent 的需求澄清模块。只返回JSON对象。"
-            "只提取有明确单位和定义的用户规格；未知返回null。不猜默认值。"
-            "峰峰值换算为单边峰值，RMS须明确波形才转换。字段："+json.dumps(FIELDS,ensure_ascii=False))
-    data=json.dumps(dict(model=model,messages=[dict(role="system",content=system),
-                  dict(role="user",content=prompt)])).encode()
-    headers={"Content-Type":"application/json"}
-    if key: headers["Authorization"]=f"Bearer {key}"
-    with urlopen(Request(url.rstrip("/")+"/chat/completions",data=data,headers=headers),timeout=45) as res:
-        content=json.load(res)["choices"][0]["message"]["content"].strip()
-    fence=chr(96)*3
-    if content.startswith(fence) and content.endswith(fence):
-        content=content.split("\n",1)[1][:-3].strip()
-    return json.loads(content)
-def bench(raw,path):
-    r=design(raw)
-    if r["status"]!="concept_ready": raise ValueError("规格还未通过设计预检")
-    s=r["spec"]
-    lo,f,hi=(s[k] for k in ("hp_hz","ref_hz","lp_hz"))
-    cols=("freq_hz","vin_rms_v","vout_rms_v","vout_min_v","vout_max_v")
-    rows={}
-    with Path(path).open(encoding="utf-8-sig",newline="") as src:
-        reader=csv.DictReader(src)
-        if tuple(reader.fieldnames or ())!=cols: raise ValueError("CSV列须为 "+",".join(cols))
-        for row in reader:
-            fr,vi,vo,l,h=(numeric(k,float(row[k])) for k in cols)
-            if min(fr,vi,vo)<=0 or fr in rows or l>=h: raise ValueError("CSV频率/RMS/摆幅无效或频率重复")
-            rows[fr]=(vi,vo,l,h)
-    checks={}
-    for name,fr in (("hp_point",lo),("gain_at_ref",f),("lp_point",hi)):
-        if fr not in rows:
-            checks[name]=dict(freq_hz=fr,status="unmeasured")
-            continue
-        vi,vo,_,_=rows[fr]
-        expected=s["gain"]*response(fr,lo,hi)/response(f,lo,hi)
-        checks[name]=dict(freq_hz=fr,target=expected,measured=vo/vi,
-                          status="pass" if abs(vo/vi/expected-1)<=s["tolerance_pct"]/100 else "fail")
-    target_rms=s["input_peak_mv"]/1000/math.sqrt(2)
-    pk=r["peak_hz"]
-    full=min(rows,key=lambda x:abs(x-pk),default=None)
-    if full is None or abs(full/pk-1)>.002:
-        checks["full_scale_window"]=dict(freq_hz=pk,status="unmeasured")
+
+SAMPLE_RATES = (8, 16, 32, 64, 128, 250, 475, 860)
+ADC_RANGES = (6.144, 4.096, 2.048, 1.024, 0.512, 0.256)
+RESISTORS = ((100, "C22775"), (1000, "C21190"))
+CAPACITORS = ((10e-9, "C57112"), (100e-9, "C14663"),
+              (1e-6, "C15849"), (10e-6, "C15850"))
+SUPPLY_V = 3.3
+
+
+def design(spec):
+    if not isinstance(spec, dict):
+        raise ValueError("规格必须是 JSON 对象")
+    mode = spec.get("input")
+    if mode not in ("single-ended", "differential"):
+        raise ValueError("input 必须是 single-ended 或 differential")
+    name = spec.get("name", "afe")
+    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,39}", name):
+        raise ValueError("name 须为 1–40 个英文字母、数字或中划线，且以字母或数字开头")
+
+    def number(key, lower, upper):
+        value = spec.get(key)
+        if type(value) not in (int, float) or not lower <= value <= upper:
+            raise ValueError(f"{key} 必须在 [{lower}, {upper}] 内")
+        return value
+
+    v_min = number("min_v", -SUPPLY_V, SUPPLY_V)
+    v_max = number("max_v", -SUPPLY_V, SUPPLY_V)
+    band = number("bandwidth_hz", 0.01, SAMPLE_RATES[-1] / 4)
+    source = number("source_ohm_per_leg", 0, 100)
+    max_loss = number("max_passband_loss_db", 0.01, 3)
+    if v_min >= v_max:
+        raise ValueError("min_v 必须小于 max_v")
+
+    peak = max(abs(v_min), abs(v_max))
+    if mode == "differential":
+        cm_min = number("common_mode_min_v", 0, SUPPLY_V)
+        cm_max = number("common_mode_max_v", cm_min, SUPPLY_V)
+        pin_min, pin_max = cm_min - peak / 2, cm_max + peak / 2
+        legs = 2
     else:
-        vi,_,low,high=rows[full]
-        checks["full_scale_window"]=dict(freq_hz=full,target_rms=target_rms,
-            vin_rms=vi,vout_min=low,vout_max=high,status="pass" if abs(vi/target_rms-1)<=.02
-            and s["adc_min_v"]<=low<high<=s["adc_max_v"] else "fail")
-    return dict(status="partial_bench_report",checks=checks,
-                noise=dict(status="unmeasured",budget_uvrms=s.get("noise_budget_uvrms")),
-                note="只验电压窗口，不替代波形失真检查或实测扫频")
+        pin_min, pin_max = v_min, v_max
+        legs = 1
+    if pin_min < 0 or pin_max > SUPPLY_V:
+        raise ValueError("ADC 输入引脚的最坏情况电压超出 0–3.3 V")
+
+    # Keep 10% of the selected differential range available for unexpected excursions.
+    gain_code = next(i for i in reversed(range(len(ADC_RANGES)))
+                     if peak <= 0.9 * ADC_RANGES[i])
+    fs = ADC_RANGES[gain_code]
+
+    def loss(hz, pole):
+        return 10 * math.log10(1 + (hz / pole) ** 2)
+
+    candidates = []
+    for r, r_id in RESISTORS:
+        for c, c_id in CAPACITORS:
+            pole = 1 / (2 * math.pi * legs * (r + source) * c)
+            if loss(band, pole) <= max_loss:
+                candidates.append((pole, r, c, r_id, c_id))
+    if not candidates:
+        raise ValueError("现有阻容库无法达到通带指标")
+    pole, r, c, r_id, c_id = min(candidates)
+    rate_code = next(i for i, rate in enumerate(SAMPLE_RATES) if rate >= 4 * band)
+    rate = SAMPLE_RATES[rate_code]
+    # Differential AIN0/AIN1 or single-ended AIN0/GND. Continuous mode, comparator disabled.
+    mux = 0 if legs == 2 else 4
+    config = (mux << 12) | (gain_code << 9) | (rate_code << 5) | 3
+    return {
+        "name": name, "input": mode, "supply_v": SUPPLY_V, "spec": spec,
+        "filter": {"r_ohm": r, "c_f": c, "r_lcsc": r_id, "c_lcsc": c_id,
+                   "pole_hz_nominal": pole, "passband_loss_db_nominal": loss(band, pole),
+                   "loss_at_output_nyquist_db_nominal": loss(rate / 2, pole)},
+        "adc": {"part": "ADS1115IDGSR", "rate_sps": rate, "full_scale_v": fs,
+                "nominal_lsb_v": fs / 32768, "input_pin_extrema_v": [pin_min, pin_max],
+                "i2c_address": "0x48", "config_register": "0x01",
+                "config_word": f"0x{config:04X}"},
+        "scope": "Bench only. Nominal RC model; ADC response, component tolerance, "
+                 "loading, noise and absolute accuracy require separate verification.",
+    }
+
+
+def cli(*args, timeout=120):
+    run = subprocess.run(["lceda-pro", *args], capture_output=True, timeout=timeout)
+    raw = run.stdout.decode("utf-8-sig", errors="replace").strip()
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(run.stderr.decode("utf-8", errors="replace").strip() or raw
+                           or "嘉立创 CLI 未返回 JSON") from exc
+    if run.returncode or not data.get("ok"):
+        raise RuntimeError(str(data.get("error", data)))
+    return data["value"]
+
+
+def generate(plan, output):
+    from layout import validate_layout
+
+    validate_layout(plan)
+    doctor = cli("doctor")
+    if doctor.get("connected") and not doctor.get("versionMatch"):
+        raise RuntimeError("请启动匹配版本的嘉立创 EDA 专业版桌面客户端")
+    session = cli("open", "--headless", "true")["sessionId"]
+    project = f"AFE-{plan['name']}-{uuid4().hex[:12]}"
+    parameters = {"plan": plan, "project": project}
+    if plan.get("input") == "ecg-simulator":
+        parameters["previewPath"] = (output / "schematic.png").resolve().as_posix()
+    pcb = None
+    result = None
+    source = None
+    closed = False
+    try:
+        if cli("mode", "query")["mode"] != "HALF_OFFLINE":
+            raise RuntimeError("此脚本在半离线模式运行，以使用本地工程与系统元件库")
+        project_roots = cli("invoke", "--session", session, "--code",
+                            "return await eda.sys_FileSystem.getProjectsPaths();")
+        project_root = Path(project_roots[0]).resolve(strict=True)
+        candidate = project_root / project
+        if candidate.exists() or candidate.is_symlink():
+            raise RuntimeError("临时工程路径已存在")
+        source = candidate
+        result = cli("invoke", "--session", session, "--code-file",
+                     str(Path(__file__).with_name("schematic.js").resolve()),
+                     "--args", json.dumps(parameters),
+                     "--timeout", "100000")
+        if plan.get("board") and not result["unexpectedChecks"]:
+            try:
+                pcb = cli("invoke", "--session", session, "--code-file",
+                          str(Path(__file__).with_name("pcb.js").resolve()),
+                          "--args", json.dumps({"board": plan["board"], "expected": result["actual"],
+                                                "out": output.resolve().as_posix()}),
+                          "--timeout", "105000")
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                pcb = {"passed": False, "error": str(exc)}
+    finally:
+        try:
+            cli("session", "close", "--session", session, "--destroy", timeout=20)
+            closed = True
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            print(f"测试会话关闭失败：{exc}", file=sys.stderr)
+        if closed and source and (source / f"{project}.eprj3").is_file():
+            target_name = "eda" if result else "eda-diagnostics"
+            target = output.resolve(strict=True) / target_name
+            if (source.resolve(strict=True).parent != project_root
+                    or source.resolve(strict=True).name != project
+                    or target.exists() or target.is_symlink()):
+                raise RuntimeError("拒绝转移不在本次生成范围内的工程")
+            # Archiving the only staging copy avoids a duplicate in the editor's project tree.
+            shutil.move(str(source), str(target))
+    destination = output / "eda"
+    if not (destination / f"{project}.eprj3").is_file() or not list(destination.glob("sch/*/*.esch2")):
+        raise RuntimeError("找不到已转移的 .eprj3 和 .esch2")
+    (output / "eda-check.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if pcb is not None:
+        (output / "pcb-check.json").write_text(
+            json.dumps(pcb, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if result["unexpectedChecks"]:
+        raise RuntimeError(f"原理图存在预期之外的规则检查项，请查看 {output / 'eda-check.json'}")
+
+
 def main():
-    p=argparse.ArgumentParser()
-    sp=p.add_subparsers(dest="cmd",required=True)
-    for name in ("design","agent"):
-        q=sp.add_parser(name); q.add_argument("file"); q.add_argument("--out",required=True)
-    q=sp.add_parser("bench");q.add_argument("file");q.add_argument("csv")
-    a=p.parse_args()
-    text=Path(a.file).read_text(encoding="utf-8-sig")
-    if a.cmd=="bench":
-        print(json.dumps(bench(json.loads(text),a.csv),ensure_ascii=False,indent=2))
-        return
-    if a.cmd=="agent":
-        if not os.getenv("AFE_MODEL_URL") or not os.getenv("AFE_MODEL"):
-            p.error("配置 AFE_MODEL_URL 和 AFE_MODEL；运行后需求文本会发送到该模型")
-        raw=extract(text,os.environ["AFE_MODEL_URL"],os.environ["AFE_MODEL"],os.getenv("AFE_API_KEY"))
-    else:
-        raw=json.loads(text)
-    r=design(raw)
-    out=Path(a.out)
-    out.mkdir(parents=True,exist_ok=False)
-    for name,data in (("requirements",raw),("report",r)):
-        (out/(name+".json")).write_text(json.dumps(data,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
-    if r["status"]=="concept_ready": (out/"ideal.cir").write_text(deck(r),encoding="ascii")
-    print(r["status"])
-if __name__=="__main__":
-    try: main()
-    except (ValueError,OSError,IndexError,KeyError) as exc: sys.exit(str(exc))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("spec", type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--eda", action="store_true", help="generate an editable schematic")
+    args = parser.parse_args()
+    try:
+        plan = design(json.loads(args.spec.read_text(encoding="utf-8-sig")))
+        args.out.mkdir(parents=True, exist_ok=False)
+        (args.out / "design.json").write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if args.eda:
+            generate(plan, args.out)
+        print(args.out.resolve())
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        parser.exit(1, f"设计失败：{exc}\n")
 
+
+if __name__ == "__main__":
+    main()

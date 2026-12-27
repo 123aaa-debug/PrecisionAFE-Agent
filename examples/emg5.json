@@ -1,0 +1,12 @@
+{
+  "topology": "emg5",
+  "peak_mv": 5, "offset_mv": 100,
+  "common_mode_min_v": 1.5, "common_mode_max_v": 1.8,
+  "source_ohm_per_leg": 500, "bandwidth_hz": 450,
+  "max_loss_db": 0.5, "min_sample_sps": 4000,
+  "board_width_mm": 60, "board_height_mm": 80,
+  "ambient_c": 40, "battery_max_v": 4.2,
+  "rail_load_ma": 85, "ldo_theta_ja_c_w": 250,
+  "max_junction_c": 100
+}
+

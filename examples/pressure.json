@@ -1,0 +1,11 @@
+{
+  "name": "pressure",
+  "input": "differential",
+  "min_v": -0.015,
+  "max_v": 0.025,
+  "common_mode_min_v": 1.40,
+  "common_mode_max_v": 1.85,
+  "source_ohm_per_leg": 100,
+  "bandwidth_hz": 5,
+  "max_passband_loss_db": 0.5
+}

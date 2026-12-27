@@ -1,45 +1,105 @@
-# PrecisionAFE Agent
+# 窄域量产级板卡端到端自动设计 Agent
 
-Windows 开发目录中的开发版。当前已支持结构化需求预检、可选大模型需求提取、理想前端分级设计、理想 SPICE 网表、CSV 台架结果核对。**尚不能交付实际器件级原理图或 PCB。** 理想网表、解析计算和实测分开记录。
+面向隔离模拟器台架的精密传感器前端。当前支持五通道肌电主控和单通道心电前端，两者都输出可编辑的嘉立创专业版文件夹工程。**工程通过软件检查后仍处于试制审查阶段。禁止接人体或音频设备。**
 
-## 运行
+## 快速复现
+
+本机验证环境为 Windows、Python 3.12.4、嘉立创 EDA 专业版 4.1.128 半离线模式。要求 `lceda-pro` 可用，系统器件库能检索到指定料号。完整工程包括 `eda` 内的工程入口、原理图、PCB 和配置，需整目录保留。每次指定一个新的输出路径。
 
 ```powershell
+python -m pip install -r requirements.txt
 python -m unittest -v
-python afe.py design example.json --out out-demo
+python agent.py --spec examples/emg5.json --out out/my-emg
+python agent.py --spec examples/emg5-offset.json --out out/my-offset
+python agent.py --spec examples/emg5.json --out out/calc-only --no-eda
 ```
 
-输出目录必须是新的，避免覆盖历史记录。设计报告会区分缺参数、指标冲突、超出当前模块支持范围和理想设计可行。示例电压与噪声指标是测试输入，不是保证值。
-
-用大模型提取规格时，先设置 AFE_MODEL_URL（兼容 chat/completions 的 API 前缀，例如本地测试服务的 /v1）、AFE_MODEL 和按需设置 AFE_API_KEY。该模式只发送指定的需求文本，不发送台架数据。模型输出落在 requirements.json，核对后可作为设计输入复用。不配置模型也能跑结构化请求。
+自然语言入口使用 [DeepSeek 工具调用](https://api-docs.deepseek.com/guides/tool_calls/)。本机设置环境变量 `DEEPSEEK_API_KEY` 后可执行下列命令。只提交需求文本、工具定义和计算结果给服务端。API 密钥从进程环境读取。工具回合中的推理字段仅在会话内回传。没有密钥时仍可运行上面的 JSON 复现路径。
 
 ```powershell
-python afe.py agent prompt.txt --out out-agent
-python afe.py bench example.json bench.csv
+python agent.py --brief examples/emg5-brief.txt --base-url https://api.deepseek.com --model deepseek-flash --out out/my-deepseek
 ```
 
-台架 CSV 标题：freq_hz,vin_rms_v,vout_rms_v,vout_min_v,vout_max_v 。单位 Hz、V；RMS 取去直流后的基波，用正弦。测 20、100、450 Hz 的增益，再在报告 peak_hz 附近以规定满幅测输出上下限。这里只测窗口，不测 THD；噪声暂不判定。先用信号源与假负载，不接人体。后续实测可另留输入端实际电压、信号源内阻、供电和环境记录。
+模型负责提取规格、解释失败并选择候选。Python 工具执行约束计算、布局检查与走线求解，官方 CLI 脚本执行原理图编辑、PCB 导入、放置、布线、铺铜、检查、导出和复开。自然语言解析仍需核对 `design.json` 中的规格。测试覆盖模拟工具调用和失败后重新选择，未用真实密钥验证模型服务。
 
-## 下一阶段
+## 五路直连 Rev C
 
-从专用前端器件的数据手册和模型核对共模/摆幅，做器件级模拟；在独立嘉立创工程中绑定实际器件、封装和连线，保存后重开并回读网表，然后再做 PCB、制造文件与台架验收。EDA 冒烟脚本只用空白独立会话，不是产品设计导出器。
+| 示例 | 矩形板框 | 最大绝对偏置 | 450 Hz 损失上限 | 自动选择 |
+|---|---|---|---|---|
+| emg5 | 60 × 80 mm | 100 mV | 0.5 dB | PGA 12、2 nF、8000 SPS |
+| emg5-offset | 64 × 85 mm | 200 mV | 0.139 dB | PGA 8、1 nF、8000 SPS |
 
+- 输入字段以 JSON 样例为准，含差模峰值与偏置、共模窗口、每臂源阻抗、带宽、衰减、最低采样率、宽高、电池上限、负载及 LDO 热边界。支持宽 60–100 mm、高 80–100 mm 的矩形。五个插座间距固定 10.922 mm，中心对齐，前端伸出约 2.45 mm。安装孔直径 3.2 mm，左右边距各 4.064 mm，上排距顶边 3.683 mm，下排距底边约 20.19 mm。暂不支持用户任意指定孔坐标、异形外壳或更换主芯片。0805 已满足尺寸，没有启用 0603 降级。
+- 本地 `emg_seed.zip` 内含用户设计派生的原理图和板层设置，限项目内部使用。默认无需访问原工程。显式设置 `EMG_TEMPLATE` 时可从经哈希核对的原工程目录重建相同底稿。导入前断言元件、走线、过孔为空。P4 的十个输入支路均用实际导线连接，原理图 71 个网络须与 `emg_nets.json` 一致。旧软排线输入已移除。插座 1 经 R26 接 RLD，2 接正端，3 接负端。先核对实物触点及线束，严禁将参考端接地。
+- `emg_floorplan.py` 维护 90 个位号中的主控布局，`emg.py` 生成五路滤波和连接器位置。`emg_router.py` 用焊盘几何构造 20 个敏感网络的顶层路径，保留内层 GND、3.3 V，优先处理晶振、基准、反馈、去耦和关键电源，再用双面网格搜索布线。板面简化丝印，`assembly.html` 可按位号和通道定位。完整铜长含插座重复焊盘分支，滤波后长度差另计。
+- [ADS1298 数据手册](https://www.ti.com/lit/ds/symlink/ads1298.pdf) 为配置复核依据。模拟器电源模型假定 3.3 V、2.4 V 参考，仅覆盖电池供电与关闭充电时的 LDO。信号模型使用每臂 2.2 kΩ，电阻和电容分别按 +1% 和 +10% 校核，估算差分 RC 与 sinc³ 衰减。`simulation.json` 以理想 RC 稳态正弦及三级滑动平均复算。实际滤波模式、参考设置、时钟精度、抗混叠、SPI 帧与整板热行为需要样机确认。`adc-config.json` 是参数建议，不含主控固件。
+- 原工程若干文字与属性不一致，按图中标注采用 R7/R11 22 Ω、R12 1 MΩ、R14 10 Ω、U2 10 µH。请对照原物料及实物。U3 的 EN 接 VOUT，按 [PW5100 数据表](https://unagidojyou.com/document/2023/03/PW5100_Datasheet_www.pwchip.com%28PW33%29.pdf) 复核器件版本和启动条件。46 个登记的未接脚保留原理图提示，包含复位、未用输入和 USB 外壳。充电热设计、接口静电防护、器件批次和插拔承力均需进一步评估。
 
-## 嘉立创原生网表复核
+## 交付与放行
 
-原生验证入口：python eda_export.py PROJECT.eprj3 PAGE_UUID NEW_OUTPUT.net --verify-probe
+先打开 `report.html`。检查 `eda-check.json`、`pcb-check.json`、`reopen-check.json`、`format-check.json`、`manufacturing-check.json` 和 `copper-check.json`。导出文件会在最终验收之前出现，失败目录中的文件不可作为投产依据。成功的肌电工程带 `release.json` 与 `sha256.json`。软件核验覆盖原生网表、DRC、飞线、尺寸、孔位、贴片角度、料号比对、过孔与钢网开窗筛查。与板厂确认 DFM，按 `bench.csv` 留存真实波形、热测试和试产结果，再决定是否放行。程序不会自动下单或声明量产合格。
 
-此脚本在独立会话中重开指定工程，等待工程树和原理图就绪，再导出 Protel2；输出文件必须是新文件。RC 测试样例的已知页 UUID 是 b177901381047e2a。--verify-probe 仅适用于这个两元件测试电路：严格比较引脚分组，同时核对料号、阻容值和封装。它不是器件级 SPICE 网表，也不等同于 PCB、DRC 或整板验收。运行 python -m unittest -v 可检查解析、错接拦截和首级偏置回归。
+## 心电 Agent
 
-## ADC 混叠双录制验收
+使用支持工具调用的 OpenAI 兼容模型。通过环境变量 `OPENAI_API_KEY` 配置密钥，`OPENAI_BASE_URL` 可指定兼容服务的 API 基地址。自然语言输入会发送给所配置的模型服务，样例只包含台架规格。
 
-adc_alias.py 比较两次不同的录制：一次输入带内正弦，一次输入会折叠到同一频率的带外干扰。两次都用实际采样率、板端实测的差分输入峰值和连续的 ADC 电压 CSV；CSV 列为 sample_index,voltage_v，从 0 开始。当前只支持相干录制，记录窗至少含 3 个整周期。混叠结果是对单一干扰频率的验收，不替代全带宽抗混叠、ADC 建立时间或噪声测试。零或不可分辨的投影不自动判合格。
+```powershell
+python agent.py --brief examples/ecg-brief.txt --model <模型名> --out out/ecg-agent
+python agent.py --spec examples/ecg-simulator.json --out out/ecg-demo-copy
+python agent.py --spec examples/ecg-wide.json --out out/ecg-wide-copy
+```
 
-示例参数仅用于合成测试，不是板上设定：采样率 2000 Hz，100 Hz 有用信号，1900 Hz 干扰，两组板端输入峰值均为 0.005 V，要求 30 dB 拒斥。
+后两条命令是离线复现入口，使用同一个确定性设计器。宽版样例同时改变了差分偏置上限、低通目标和板框尺寸。每次使用新的输出目录。打开输出目录中的 `report.html` 浏览指标、BOM 和工程。首版心电链路可在器件库里选择 INA333 的增益电阻、OPA320 二级增益、滤波电阻和电容，以及 ADS1115 的量程和采样配置。偏置由分压和缓冲得到，ADS1115 差分测量调理输出相对偏置的变化。
 
-python adc_alias.py wanted.csv nuisance.csv --fs 2000 --wanted-hz 100 --nuisance-hz 1900 --wanted-in-peak-v 0.005 --nuisance-in-peak-v 0.005 --min-rejection-db 30
+| 环节 | 样例结果 |
+| --- | --- |
+| INA333 差分输入与一级放大 | 6 倍，包含最大输入直流偏置时，名义输出范围 0.72–2.58 V |
+| 隔直与二级放大 | 高通拐点约 0.48 Hz，二级约 26.6 倍，总增益约 159.8 倍 |
+| 偏置与输出低通 | 1.65 V，低通拐点约 40.8 Hz |
+| ADC | AIN0–AIN1，±1.024 V，单次转换，250 SPS 配置，触发字 0x87A3 |
 
-同样的 100 Hz CSV 谱峰可能来自不同输入。示例一阶 20/450 Hz 滤波只给约 12.37 dB 拒斥，会被判不合格。20 和 450 Hz 在当前模型中是单级极点，不表示这段频带内都达到 200 V/V ±5%；示例增益容差只定义在 100 Hz。正式规格须确认是给极点还是要求平坦通带。
+以上是名义计算。单次转换的启动与轮询有开销，实际采样间隔以记录的时间戳为准。原理图供台架心电模拟器测试用。输入回路、恢复时间、抗混叠、噪声与增益误差待硬件验证。
 
-## V1 native schematic
-See [V1.md](V1.md) for the board design, native generator and readback process.
+`board_width_mm` 与 `board_height_mm` 为矩形 PCB 外形，当前布局支持 50–80 mm × 36–60 mm。布局沿输入、模拟放大、采样和数字接口分组；四个直径 3.2 mm 的安装孔距相邻板边各 4 mm。Agent 用嘉立创 CLI 同步原理图与 PCB，核对网络，再运行布线和 PCB DRC。报告保留未布连线和 DRC 结果，通过路由、零未布连线和 PCB DRC 后才尝试导出 Gerber 与贴片坐标。
+
+在原理图上，输入、差分放大、滤波与后级放大、ADC、偏置及去耦各有明确范围。信号主线用实际导线连接。PCB 将输入、放大、滤波、ADC 与 I²C 沿同一布置带排列，偏置电路放在主链下方。生成器核对了位号归属、信号顺序、关键器件距离与安装孔禁放范围。实际摆放坐标、优先网络的线长以及底层地铜的重建结果均记录在 PCB 报告中。新增板型接入出板流程时须提供同样的布局约束。
+
+Rev B 根据封装实际引脚方向摆放 INA333、OPA320 和 ADS1115。六条主信号路径先按焊盘坐标在顶层以 45° 转折生成并锁定，自动布线只补其余分支和网络。平台完成布线后，再用锁定走线的实际坐标核对六条路径的连通性。丝印使用统一朝向、可追溯到器件位号的位置和两端接口引脚标签。布局依据 [TI 仪表放大器布板建议](https://e2e.ti.com/blogs_/archives/b/precisionhub/posts/how-to-layout-a-pcb-for-an-instrumentation-amplifier)。
+
+制造文件检查会从 Gerber 和钻孔文件读回板框、孔径和孔位，并将坐标文件中的位号与 PCB 交叉核对。嘉立创 4.1.128 为此样板生成的 PCB 文件会触发严格格式检查中的字段提示，详情保存在 `pcb-format-check.json`；同一工程可在官方客户端重新打开并再次执行 PCB DRC。
+
+上述验证用于产生可审阅的样板工程。量产验收还包括板厂工艺复查、器件供货和封装确认，以及样板的电气性能、温升和生产测试。
+
+将 `adc_capture.py` 和生成的 `adc-config.json` 复制到支持 MicroPython 的台架控制器，向 `samples(i2c, profile, count)` 传入已按控制器引脚初始化的 `machine.I2C`。返回值包含时间戳、带符号 ADC 码和换算后的差分电压。
+
+## 通用电压链复现
+
+在嘉立创 EDA 专业版桌面客户端打开半离线模式。确认 `lceda-pro` 在 PATH 中，再执行：
+
+```powershell
+lceda-pro doctor
+python afe.py examples/pressure.json --out out/pressure-demo --eda
+python afe.py examples/ecg-replay.json --out out/ecg-demo --eda
+python afe.py examples/temperature.json --out out/temperature-demo --eda
+python -m unittest -v
+```
+
+每次指定一个新的输出目录。去掉 `--eda` 可只运行规格核算。脚本只在自己启动的隐藏会话里生成工程。会话关闭后，把本次新建的工程转移到 `out/<案例>/eda/`，保留这一份。生成后可双击该目录下的 `.eprj3`。旧电压链入口目前仍仅用于复现原理图。
+
+- `design.json` 包含输入规格、所选料号、名义 RC 响应、ADC 量程与采样配置。
+- `eda-check.json` 包含期望连接、EDA 读回的网表和原理图规则检查结果。脚本逐项核对器件料号和引脚网络。规则检查中，U1 的 ALERT/RDY、AIN2、AIN3 悬空是预期结果。
+
+## 旧电压链支持的电气范围
+
+单通道，3.3 V 供电，ADS1115 后端。电压输入支持单端或差分，源阻抗每端 0–100 Ω。输入字段使用 SI 单位。差分 `min_v/max_v` 是两引脚之差，包含信号和偏置的极值。`common_mode_min_v/common_mode_max_v` 是两引脚电压的平均值范围。单端 `min_v/max_v` 相对于板上 GND。`bandwidth_hz` 是需保留的最高频率。
+
+脚本选择一阶无源 RC、ADC 内部可编程增益和每秒采样数，检查 ADC 引脚电压及增益裕量。RC 结果为名义小信号估算。报告中的输出奈奎斯特频率衰减用于了解候选滤波方案，完整带外抑制、ADC 数字滤波、噪声和精度须另行验证。
+
+| 接口 | 引脚 |
+| --- | --- |
+| J1 | 1 模拟输入正端，2 差分负端或单端地，3 地 |
+| J2 | 1 供电 3.3 V，2 地，3 SDA，4 SCL |
+
+样例参数为合成规格。压力样例假设桥式传感器已由外部电路激励，心电样例用于低阻抗信号回放，温度样例假设模块已输出模拟电压。首版工程用于台架测试。
+
+器件与接口参考 [TI INA333](https://www.ti.com/product/INA333)、[TI OPA320](https://www.ti.com/product/OPA320)、[TI ADS1115](https://www.ti.com/lit/ds/symlink/ads1115.pdf)、[嘉立创专业版 CLI 文档](https://prodocs.lceda.cn/cn/api/guide/cli.html)。

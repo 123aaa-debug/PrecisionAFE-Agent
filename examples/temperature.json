@@ -1,0 +1,9 @@
+{
+  "name": "temperature",
+  "input": "single-ended",
+  "min_v": 0.20,
+  "max_v": 2.50,
+  "source_ohm_per_leg": 50,
+  "bandwidth_hz": 2,
+  "max_passband_loss_db": 0.5
+}
