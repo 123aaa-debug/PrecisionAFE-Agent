@@ -18,3 +18,7 @@
 2026-12-27 运行 `python -m unittest -v`：85 项，78 通过、2 跳过、2 失败、3 错误。AIR8 4 项：`test_corner_and_impossible`、`test_stencil_center_windows`、`test_onboard_neutron`、`test_solve_and_route`，当前变化与旧断言不一致，待实际修复。EMG `test_blank_seed_and_routing` 需要明确仅内部使用的 `emg_seed.zip`，因此公开版不能直接复现该历史工程。禁止以降低验收条件或删掉失败测试冒充通过。
 
 下列与 EDA 文件生成不同，是 7 个结构化计算正例及 2 个冲突负例的软件复现测试，已实际执行。运行方式和预期见 README。
+
+## 负例验收防止误判
+
+`python scripts/reproduce.py` 的两个不可行案例必须以 exit 1 退出、输出对应约束的明确拒绝原因且不产生设计输出。`python scripts/test_reproduce.py` 验证异常退出码、无关错误、带 traceback 的崩溃、导致设计输出的拒绝均不算通过。
