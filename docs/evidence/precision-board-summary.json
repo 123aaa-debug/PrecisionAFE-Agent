@@ -1,0 +1,97 @@
+{
+  "note": "2026-12-25真实生成报告摘录；不是2026-12-27重新进行EDA验证，原报告SHA256用于溯源。",
+  "cases": [
+    {
+      "case": "pt100",
+      "outline_mm": [
+        49.0,
+        35.00001
+      ],
+      "components": 25,
+      "drc_count": 0,
+      "unrouted": 0,
+      "reopen_passed": true,
+      "manufacturing_passed": true,
+      "process_passed": true,
+      "verified": true,
+      "measurements": null,
+      "production_released": false,
+      "firmware_simulated": true,
+      "source_sha256": {
+        "release": "d14a4f7d25195b3531927a3ae7db2deeaeb26ecdc55b7390b70bb052d32ba72c",
+        "reopen-check": "a57c59839970aa6d363ca50b08ac5b515b84e20f920543a26bbe3870c5799338",
+        "manufacturing-check": "6e040672cf63761ed8cee86d0056cf2269a1d5c58025de389bf2e34ab6397898",
+        "process-check": "eb591765f1ecf9ec07b31f8b7fdf01767c191a25c93b14edb797cd8bef26ad52"
+      }
+    },
+    {
+      "case": "pt100-wide",
+      "outline_mm": [
+        51.0,
+        36.0
+      ],
+      "components": 25,
+      "drc_count": 0,
+      "unrouted": 0,
+      "reopen_passed": true,
+      "manufacturing_passed": true,
+      "process_passed": true,
+      "verified": true,
+      "measurements": null,
+      "production_released": false,
+      "firmware_simulated": true,
+      "source_sha256": {
+        "release": "0c19c24b63e53c9fde05ded5162cbeecd196103a30a47b8e48f30b9def03de91",
+        "reopen-check": "e315cb188148b5bd2a44969d963657863713d3f292a3cff4af4d9064e4a23bb5",
+        "manufacturing-check": "be4b5dbc2a6292a012cb57773472d8388640215e6ff361467816bffe700f74f5",
+        "process-check": "d658133b631c16787f045d566abc2ca09bd4abbe539da4ccc7231f8aed643abd"
+      }
+    },
+    {
+      "case": "photo",
+      "outline_mm": [
+        53.99999,
+        35.00001
+      ],
+      "components": 32,
+      "drc_count": 0,
+      "unrouted": 0,
+      "reopen_passed": true,
+      "manufacturing_passed": true,
+      "process_passed": true,
+      "verified": true,
+      "measurements": null,
+      "production_released": false,
+      "firmware_simulated": true,
+      "source_sha256": {
+        "release": "e1721cd4c9dc3f8bd0df0202ac626dbbf531023c55065feec9b91392be01c4bf",
+        "reopen-check": "5cd7d246c259b0a7e2aecb175edebbb6a71dfd4e1727a7e9cf8d6006906f0815",
+        "manufacturing-check": "d8e5d73585c7b8ba75b77e6396a1be5307336e4b0ccfd43d99606a118f4acd73",
+        "process-check": "53833351438524edb01eac5db6240e2b735c70334882bc82375923859884b06e"
+      }
+    },
+    {
+      "case": "photo-wide",
+      "outline_mm": [
+        55.99999,
+        36.0
+      ],
+      "components": 32,
+      "drc_count": 0,
+      "unrouted": 0,
+      "reopen_passed": true,
+      "manufacturing_passed": true,
+      "process_passed": true,
+      "verified": true,
+      "measurements": null,
+      "production_released": false,
+      "firmware_simulated": true,
+      "source_sha256": {
+        "release": "2fe0f719d40fd687d37d316e1a6eb1d93b805bda4e04a04a90f6454c4858f63e",
+        "reopen-check": "45f217f09aa281e7079fbb7acfccaacc74179c4023394816117d45887d9350e4",
+        "manufacturing-check": "8982a8ecc97aad29b134502e5c685f0ba6af153256d7b8b68ffbdfa49fa0091f",
+        "process-check": "2d41d99cb8cf02d001602b9a946e7b43e4951a95952ff903b36b50909777570a"
+      }
+    }
+  ]
+}
